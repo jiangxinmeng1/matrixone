@@ -3142,9 +3142,13 @@ func unswapUUIDTimeParts(u types.Uuid) types.Uuid {
 // the corrected MySQL range without changing those saved expressions.
 type unixTimestampBounds struct{ lower, upper int64 }
 
-func (bounds unixTimestampBounds) microseconds(value types.Timestamp) (int64, bool) {
-	unixMicro := int64(value) - int64(types.UnixToTimestamp(0))
-	return unixMicro, unixMicro >= bounds.lower && unixMicro <= bounds.upper
+// Check the signed value before converting to seconds or unsigned decimal storage.
+func (bounds unixTimestampBounds) microsecondsOrZero(value types.Timestamp) int64 {
+	micros := int64(value) - int64(types.UnixToTimestamp(0))
+	if micros < bounds.lower || micros > bounds.upper {
+		return 0
+	}
+	return micros
 }
 
 func currentUnixTimestampBounds() unixTimestampBounds {
@@ -3167,7 +3171,7 @@ func UnixTimestampLiteralStableAcrossTimeZones(value string) bool {
 		return false
 	}
 	bounds := currentUnixTimestampBounds()
-	micro, _ := bounds.microseconds(timestamp)
+	micro := bounds.microsecondsOrZero(timestamp)
 	const margin = 48 * 60 * 60 * types.MicroSecsPerSec
 	return micro >= bounds.lower+margin && micro <= bounds.upper-margin
 }
@@ -3191,20 +3195,10 @@ func builtInUnixTimestampLegacy(parameters []*vector.Vector, result vector.Funct
 // behavior. In particular, Timestamp.Unix truncates a fractional negative
 // second toward zero, while a whole negative second returns NULL.
 func executeUnixTimestampReleasedInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int) error {
-	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
-	rs := vector.MustFunctionResult[int64](result)
-	for i := uint64(0); i < uint64(length); i++ {
-		value, null := p1.GetValue(i)
+	return opUnaryFixedToFixedWithNullCheck(parameters, result, length, func(value types.Timestamp) (int64, bool) {
 		seconds := value.Unix()
-		if null || value == types.ZeroTimestamp || seconds < 0 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else if err := rs.Append(seconds, false); err != nil {
-			return err
-		}
-	}
-	return nil
+		return seconds, seconds < 0
+	})
 }
 
 func executeUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
@@ -3223,58 +3217,15 @@ func executeUnixTimestamp(parameters []*vector.Vector, result vector.FunctionRes
 		return nil
 	}
 
-	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
 	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		var zero types.Decimal128
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetValue(i)
-			unixMicro, inRange := bounds.microseconds(v1)
-			if null1 {
-				if err := rs.Append(zero, true); err != nil {
-					return err
-				}
-			} else if v1 == types.ZeroTimestamp {
-				if err := rs.Append(zero, true); err != nil {
-					return err
-				}
-			} else if !inRange {
-				if err := rs.Append(zero, false); err != nil {
-					return err
-				}
-			} else {
-				val := types.Decimal128{B0_63: uint64(unixMicro), B64_127: 0}
-				if err := rs.Append(val, false); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return opUnaryFixedToFixedWithNullCheck(parameters, result, length, func(value types.Timestamp) (types.Decimal128, bool) {
+			micros := bounds.microsecondsOrZero(value)
+			return types.Decimal128{B0_63: uint64(micros)}, value == types.ZeroTimestamp
+		})
 	}
-
-	rs := vector.MustFunctionResult[int64](result)
-	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetValue(i)
-		unixMicro, inRange := bounds.microseconds(v1)
-		if null1 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else if v1 == types.ZeroTimestamp {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else if !inRange {
-			if err := rs.Append(0, false); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(unixMicro/types.MicroSecsPerSec, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return opUnaryFixedToFixedWithNullCheck(parameters, result, length, func(value types.Timestamp) (int64, bool) {
+		return bounds.microsecondsOrZero(value) / types.MicroSecsPerSec, value == types.ZeroTimestamp
+	})
 }
 
 // DATETIME is a wall-clock value. Convert it directly using the session time
@@ -3289,47 +3240,16 @@ func builtInUnixTimestampDatetimeLegacy(parameters []*vector.Vector, result vect
 }
 
 func executeUnixTimestampDatetime(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
-	p1 := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 	zone := proc.GetSessionInfo().TimeZone
 	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		for i := uint64(0); i < uint64(length); i++ {
-			value, null := p1.GetValue(i)
-			if null || value == types.ZeroDatetime {
-				if err := rs.Append(types.Decimal128{}, true); err != nil {
-					return err
-				}
-				continue
-			}
-			unixMicro, inRange := bounds.microseconds(value.ToTimestamp(zone))
-			if !inRange {
-				unixMicro = 0
-			}
-			if err := rs.Append(types.Decimal128{B0_63: uint64(unixMicro)}, false); err != nil {
-				return err
-			}
-		}
-		return nil
+		return opUnaryFixedToFixedWithNullCheck(parameters, result, length, func(value types.Datetime) (types.Decimal128, bool) {
+			micros := bounds.microsecondsOrZero(value.ToTimestamp(zone))
+			return types.Decimal128{B0_63: uint64(micros)}, value == types.ZeroDatetime
+		})
 	}
-
-	rs := vector.MustFunctionResult[int64](result)
-	for i := uint64(0); i < uint64(length); i++ {
-		value, null := p1.GetValue(i)
-		if null || value == types.ZeroDatetime {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-		unixMicro, inRange := bounds.microseconds(value.ToTimestamp(zone))
-		if !inRange {
-			unixMicro = 0
-		}
-		if err := rs.Append(unixMicro/types.MicroSecsPerSec, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return opUnaryFixedToFixedWithNullCheck(parameters, result, length, func(value types.Datetime) (int64, bool) {
+		return bounds.microsecondsOrZero(value.ToTimestamp(zone)) / types.MicroSecsPerSec, value == types.ZeroDatetime
+	})
 }
 
 func parseTimestampForUnix(loc *time.Location, s string) (types.Timestamp, bool) {
@@ -3340,11 +3260,35 @@ func parseTimestampForUnix(loc *time.Location, s string) (types.Timestamp, bool)
 	return ts, false
 }
 
+// Current string overloads return numeric zero for malformed text, but
+// preserve SQL NULL and the zero-date sentinel as NULL.
+func unixTimestampStringMicros(zone *time.Location, value []byte, null bool) (int64, bool) {
+	if null {
+		return 0, true
+	}
+	timestamp, invalid := parseTimestampForUnix(zone, string(value))
+	if invalid {
+		return 0, false
+	}
+	return currentUnixTimestampBounds().microsecondsOrZero(timestamp), timestamp == types.ZeroTimestamp
+}
+
 func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, currentUnixTimestampBounds())
+	input := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	zone := proc.GetSessionInfo().TimeZone
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := input.GetStrValue(i)
+		micros, isNull := unixTimestampStringMicros(zone, value, null)
+		if err := rs.Append(micros/types.MicroSecsPerSec, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	zone := proc.GetSessionInfo().TimeZone
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -3355,7 +3299,7 @@ func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, resul
 			}
 			continue
 		}
-		timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(value))
+		timestamp, invalid := parseTimestampForUnix(zone, string(value))
 		seconds := timestamp.Unix()
 		if invalid || timestamp == types.ZeroTimestamp || seconds < 0 {
 			if err := rs.Append(0, true); err != nil {
@@ -3368,90 +3312,22 @@ func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, resul
 	return nil
 }
 
-func executeUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[int64](result)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetStrValue(i)
-		if null1 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(v1))
-			if invalid {
-				if err := rs.Append(0, false); err != nil {
-					return err
-				}
-				continue
-			}
-			unixMicro, inRange := bounds.microseconds(timestamp)
-			if timestamp == types.ZeroTimestamp {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
-			if !inRange {
-				if err := rs.Append(0, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := rs.Append(unixMicro/types.MicroSecsPerSec, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-var _ = builtInUnixTimestampVarcharToFloat64
-
-func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[float64](result)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetStrValue(i)
-		if null1 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			val, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(v1))
-			if invalid {
-				if err := rs.Append(0, false); err != nil {
-					return err
-				}
-				continue
-			}
-			unixMicro, inRange := currentUnixTimestampBounds().microseconds(val)
-			if val == types.ZeroTimestamp {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			} else if !inRange {
-				if err := rs.Append(0, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := rs.Append(float64(unixMicro)/float64(types.MicroSecsPerSec), false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, currentUnixTimestampBounds())
+	input := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[types.Decimal128](result)
+	zone := proc.GetSessionInfo().TimeZone
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := input.GetStrValue(i)
+		micros, isNull := unixTimestampStringMicros(zone, value, null)
+		if err := rs.Append(types.Decimal128{B0_63: uint64(micros)}, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	zone := proc.GetSessionInfo().TimeZone
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 	var zero types.Decimal128
@@ -3463,7 +3339,7 @@ func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, 
 			}
 			continue
 		}
-		timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(value))
+		timestamp, invalid := parseTimestampForUnix(zone, string(value))
 		if invalid || timestamp == types.ZeroTimestamp {
 			if err := rs.Append(zero, true); err != nil {
 				return err
@@ -3480,46 +3356,6 @@ func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, 
 			}
 		} else if err := rs.Append(unix, false); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-func executeUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Decimal128](result)
-
-	var d types.Decimal128
-	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetStrValue(i)
-		if null1 {
-			if err := rs.Append(d, true); err != nil {
-				return err
-			}
-		} else {
-			timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(v1))
-			if invalid {
-				if err := rs.Append(d, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if timestamp == types.ZeroTimestamp {
-				if err := rs.Append(d, true); err != nil {
-					return err
-				}
-				continue
-			}
-			unixMicro, inRange := bounds.microseconds(timestamp)
-			if !inRange {
-				if err := rs.Append(d, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := rs.Append(types.Decimal128{B0_63: uint64(unixMicro)}, false); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

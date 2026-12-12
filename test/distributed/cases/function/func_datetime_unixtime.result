@@ -319,6 +319,12 @@ SELECT UNIX_TIMESTAMP(CAST('2024-03-10 03:30:00' AS DATETIME)) AS valid_datetime
 valid_datetime
 1710055800
 SET time_zone = '+00:00';
+SELECT UNIX_TIMESTAMP('1970-01-01 00:00:00') = 0 AS epoch,
+UNIX_TIMESTAMP('1970-01-01 00:00:00.000000') = 0 AS fractional_epoch,
+UNIX_TIMESTAMP('1969-12-31 23:59:59') = 0 AS pre_epoch,
+UNIX_TIMESTAMP('1969-12-31 23:59:59.500000') = 0 AS fractional_pre_epoch;
+epoch    fractional_epoch    pre_epoch    fractional_pre_epoch
+1    1    1    1
 SELECT UNIX_TIMESTAMP('1970-01-01 00:00:00.999999') = 0 AS before_min,
 UNIX_TIMESTAMP('1970-01-01 00:00:01.000000') = 1 AS at_min,
 UNIX_TIMESTAMP('3001-01-18 23:59:59.999999') = 32536771199.999999 AS at_max,
