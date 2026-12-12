@@ -16,8 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -29,95 +27,74 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// buildMaterializedViewIncrementalPlan recognizes the row-local subset that can
-// be evaluated over a bounded VALUES batch by the normal SQL engine. Expressions
-// outside this subset deliberately leave IncrementalSpec empty so the consumer
-// performs a snapshot-consistent full refresh instead.
-func buildMaterializedViewIncrementalPlan(stmt *tree.Select, outputCols []*ColDef, stateTable ...string) (string, []*ColDef, string) {
-	return buildMaterializedViewIncrementalPlanForDatabase(stmt, outputCols, "", stateTable...)
-}
-
-func buildMaterializedViewIncrementalPlanForDatabase(stmt *tree.Select, outputCols []*ColDef, defaultDB string, stateTable ...string) (string, []*ColDef, string) {
+// Keep the description typed until the entire definition has been admitted.
+// A UNION uses one physical state layout for all branches.
+func buildMaterializedViewIncrementalPlan(stmt *tree.Select, outputCols []*ColDef, stateTable string) (*materializedViewIncrementalDescription, []*ColDef, string) {
 	if stmt == nil || stmt.With != nil || stmt.TimeWindow != nil || stmt.Limit != nil || stmt.RankOption != nil {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 	if _, ok := stmt.Select.(*tree.SelectClause); ok {
-		return buildMaterializedViewIncrementalBranchPlan(stmt, outputCols, defaultDB, 0, stateTable...)
+		return buildMaterializedViewIncrementalBranchPlan(stmt, outputCols, 0, stateTable)
 	}
 	clauses, ok := materializedViewUnionAllClauses(stmt.Select)
 	if !ok || len(clauses) < 2 || len(clauses) > materializedViewMaxDirectInputs {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 	var commonCols []*ColDef
-	var common materializedViewIncrementalDescription
+	var common *materializedViewIncrementalDescription
 	refreshBranches := make([]string, 0, len(clauses))
 	branches := make([]materializedViewIncrementalBranch, 0, len(clauses))
 	for i, clause := range clauses {
-		branchStmt := &tree.Select{Select: clause}
-		encoded, stateCols, refreshSQL := buildMaterializedViewIncrementalBranchPlan(
-			branchStmt, outputCols, defaultDB, i+1, stateTable...,
-		)
-		if encoded == "" || (i > 0 && !materializedViewStateColumnsCompatible(commonCols, stateCols)) {
-			return "", nil, ""
-		}
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			return "", nil, ""
-		}
-		var branch materializedViewIncrementalDescription
-		if json.Unmarshal(decoded, &branch) != nil {
-			return "", nil, ""
+		branch, stateCols, refreshSQL := buildMaterializedViewIncrementalBranchPlan(
+			&tree.Select{Select: clause}, outputCols, i+1, stateTable)
+		if branch == nil {
+			return nil, nil, ""
 		}
 		if i == 0 {
-			commonCols = stateCols
-			common = branch
-		} else if !materializedViewIncrementalBranchesCompatible(&common, &branch) {
-			return "", nil, ""
+			commonCols, common = stateCols, branch
+		} else if !materializedViewStateColumnsCompatible(commonCols, stateCols) ||
+			!materializedViewIncrementalBranchesCompatible(common, branch) {
+			return nil, nil, ""
 		}
-		branches = append(branches, materializedViewIncrementalBranch{Description: &branch})
+		branches = append(branches, materializedViewIncrementalBranch{Description: branch})
 		refreshBranches = append(refreshBranches, refreshSQL)
 	}
 	union := materializedViewIncrementalDescription{
 		Version: 3, Strategy: "union-all", SourceAlias: "__mo_union_all__",
 		GroupKeyColumn: common.GroupKeyColumn, RowCountColumn: common.RowCountColumn,
-		StateColumns: append([]string(nil), common.StateColumns...), StateTable: common.StateTable,
+		StateColumns: common.StateColumns, StateTable: common.StateTable,
 		Branches: branches,
 	}
-	b, err := json.Marshal(union)
-	if err != nil {
-		return "", nil, ""
-	}
-	return base64.StdEncoding.EncodeToString(b), commonCols, strings.Join(refreshBranches, " UNION ALL ")
+	return &union, commonCols, strings.Join(refreshBranches, " UNION ALL ")
 }
 
 func buildMaterializedViewIncrementalBranchPlan(
 	stmt *tree.Select,
 	outputCols []*ColDef,
-	defaultDB string,
 	branchID int,
-	stateTable ...string,
-) (string, []*ColDef, string) {
+	stateTable string,
+) (*materializedViewIncrementalDescription, []*ColDef, string) {
 	clause, ok := stmt.Select.(*tree.SelectClause)
 	if !ok ||
 		clause.From == nil || len(clause.From.Tables) != 1 || len(clause.Exprs) != len(outputCols) {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 	selectDistinct := clause.Distinct
 	if selectDistinct {
 		if clause.GroupBy != nil {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 	} else if clause.GroupBy == nil || clause.GroupBy.Cube || clause.GroupBy.Rollup ||
 		clause.GroupBy.GroupingSets || clause.GroupBy.Apart {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 	source := materializedViewSourceTable(clause.From.Tables[0])
 	if source == nil {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 	sourceAlias := materializedViewSourceAlias(clause.From.Tables[0])
 	if sourceAlias == "" {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 
 	collector := &materializedViewIncrementalColumnCollector{}
@@ -135,8 +112,16 @@ func buildMaterializedViewIncrementalBranchPlan(
 	}
 	for _, exprs := range groupExprLists {
 		for _, expr := range exprs {
+			// DISTINCT state replays its grouping expressions in a generated
+			// SELECT. Integer literals would be interpreted there as output
+			// ordinals, so they cannot be represented safely in the delta plan.
+			if selectDistinct {
+				if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
+					return nil, nil, ""
+				}
+			}
 			if !materializedViewIncrementalScalarSupported(expr) || !collector.collect(expr) {
-				return "", nil, ""
+				return nil, nil, ""
 			}
 			sql := materializedViewIncrementalExprSQL(expr)
 			groupBySQL[strings.ToLower(sql)] = len(groups)
@@ -144,7 +129,7 @@ func buildMaterializedViewIncrementalBranchPlan(
 		}
 	}
 	if len(groups) == 0 {
-		return "", nil, ""
+		return nil, nil, ""
 	}
 
 	spec := materializedViewIncrementalDescription{
@@ -157,16 +142,12 @@ func buildMaterializedViewIncrementalBranchPlan(
 		Groups:         groups,
 		RowCountColumn: materializedViewUniqueStateColumn(outputCols, "__mo_mv_row_count"),
 	}
-	if spec.SourceDatabase == "" {
-		spec.SourceDatabase = defaultDB
-	}
 	if branchID > 0 {
 		spec.Version = 3
 	}
-	needsAuxiliaryState := false
 	if clause.Where != nil {
 		if !materializedViewIncrementalScalarSupported(clause.Where.Expr) || !collector.collect(clause.Where.Expr) {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 		spec.Filter = materializedViewIncrementalExprSQL(clause.Where.Expr)
 	}
@@ -177,14 +158,25 @@ func buildMaterializedViewIncrementalBranchPlan(
 		// omitted from the ISCP batch and leave group visibility stale.
 		havingAliases := materializedViewIncrementalHavingAliases(clause.Exprs)
 		if !materializedViewIncrementalHavingSupported(clause.Having.Expr) || !collector.collectWithAliases(clause.Having.Expr, havingAliases) {
-			return "", nil, ""
+			return nil, nil, ""
 		}
-		// HAVING is maintained by rebuilding only the affected groups at the
-		// iteration boundary. Keep the original expression in the spec so the
-		// refresh SQL evaluates it with the normal planner semantics.
-		spec.Having = materializedViewIncrementalExprSQL(clause.Having.Expr)
+	}
+
+	// A floating sum is not associative. Even an insert-only batch can lose
+	// the contribution of a small value before it meets the previous sum.
+	// HAVING can also change visibility in either direction.
+	rebuild := clause.Having != nil
+	for i, projection := range clause.Exprs {
+		if fn, ok := projection.Expr.(*tree.FuncExpr); ok && types.T(outputCols[i].Typ.Id).IsFloat() {
+			name := materializedViewIncrementalFunctionName(fn)
+			if name == "sum" || name == "avg" {
+				rebuild = true
+				break
+			}
+		}
+	}
+	if rebuild {
 		spec.Strategy = "hybrid-affected-group"
-		needsAuxiliaryState = true
 	}
 
 	stateCols := []*ColDef{materializedViewStateColumn(spec.RowCountColumn, Type{Id: int32(types.T_int64)}, false)}
@@ -196,96 +188,73 @@ func buildMaterializedViewIncrementalBranchPlan(
 		outputName := outputCols[i].Name
 		if groupIdx, found := groupBySQL[strings.ToLower(materializedViewIncrementalExprSQL(selectExpr.Expr))]; found {
 			if spec.Groups[groupIdx].OutputColumn != "" {
-				return "", nil, ""
+				return nil, nil, ""
 			}
 			spec.Groups[groupIdx].OutputColumn = outputName
-			spec.Groups[groupIdx].NotNullable = outputCols[i].Typ.NotNullable
 			continue
 		}
 		if selectDistinct {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 		fn, ok := selectExpr.Expr.(*tree.FuncExpr)
 		if !ok || fn.WindowSpec != nil || len(fn.OrderBy) != 0 {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 		name := materializedViewIncrementalFunctionName(fn)
 		if name != "count" && name != "sum" && name != "avg" && name != "min" && name != "max" {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 		agg := materializedViewIncrementalAggregate{Kind: name, OutputColumn: outputName}
 		if fn.Type == tree.FUNC_TYPE_DISTINCT {
-			// DISTINCT state uses a byte-serialized value key. Until expression
-			// result types are available here, admit only a source column; an
-			// arithmetic expression can produce floating signed zero even when
-			// all of its source columns are integral.
+			// DISTINCT state serializes the original column value as its key.
 			if (name != "count" && name != "sum" && name != "avg") || len(fn.Exprs) != 1 {
-				return "", nil, ""
+				return nil, nil, ""
 			}
 			if _, directColumn := fn.Exprs[0].(*tree.UnresolvedName); !directColumn || !materializedViewIncrementalScalarSupported(fn.Exprs[0]) || !collector.collect(fn.Exprs[0]) {
-				return "", nil, ""
+				return nil, nil, ""
 			}
 			agg.Kind = name + "_distinct"
-			if name == "count" {
-				agg.Kind = "count_distinct"
-			}
 			agg.StateIndex = len(spec.Aggregates) + 1
 			agg.InputExpression = materializedViewIncrementalExprSQL(fn.Exprs[0])
-			spec.Strategy = "hybrid-state"
-			needsAuxiliaryState = true
 		} else if name == "count" && (len(fn.Exprs) == 0 || len(fn.Exprs) == 1 && isMaterializedViewStar(fn.Exprs[0])) {
 			agg.Kind = "count_star"
 		} else {
 			if len(fn.Exprs) != 1 || !materializedViewIncrementalScalarSupported(fn.Exprs[0]) || !collector.collect(fn.Exprs[0]) {
-				return "", nil, ""
+				return nil, nil, ""
 			}
 			agg.InputExpression = materializedViewIncrementalExprSQL(fn.Exprs[0])
 			if name == "count" {
 				agg.Kind = "count_column"
 			}
 		}
-		if agg.Kind == "count_distinct" {
-			// The visible value is initialized by the normal snapshot query. Tail
-			// maintenance stores exact value multiplicities in the auxiliary state
-			// table and updates this column only on 0<->1 transitions.
-		} else if agg.Kind == "sum_distinct" || agg.Kind == "avg_distinct" {
+		if rebuild {
+			// The boundary query computes the whole group. Only group keys
+			// need markers, with no per-value DISTINCT or SUM state.
+			continue
+		}
+		if name == "min" || name == "max" || agg.StateIndex > 0 {
+			spec.Strategy = "hybrid-state"
+		}
+		if name == "sum" || name == "avg" {
 			if name == "avg" && materializedViewAvgSumScaleAmbiguous(outputCols[i].Typ) {
-				return "", nil, ""
+				return nil, nil, ""
 			}
-			agg.StateSumColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_distinct_sum_%d", i))
-			agg.StateCountColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_distinct_count_%d", i))
+			input := agg.InputExpression
+			if fn.Type == tree.FUNC_TYPE_DISTINCT {
+				input = "DISTINCT " + input
+			}
+			agg.StateSumColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_sum_%d", i))
+			agg.StateCountColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_count_%d", i))
 			stateCols = append(stateCols,
 				materializedViewStateColumn(agg.StateSumColumn, materializedViewSumStateType(outputCols[i].Typ, name == "avg"), true),
 				materializedViewStateColumn(agg.StateCountColumn, Type{Id: int32(types.T_int64)}, false))
-			stateExprs = append(stateExprs,
-				"sum(DISTINCT "+agg.InputExpression+")", "count(DISTINCT "+agg.InputExpression+")")
-		} else if name == "avg" {
-			if materializedViewAvgSumScaleAmbiguous(outputCols[i].Typ) {
-				return "", nil, ""
-			}
-			agg.StateSumColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_avg_sum_%d", i))
-			agg.StateCountColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_avg_count_%d", i))
-			stateCols = append(stateCols,
-				materializedViewStateColumn(agg.StateSumColumn, materializedViewSumStateType(outputCols[i].Typ, true), true),
-				materializedViewStateColumn(agg.StateCountColumn, Type{Id: int32(types.T_int64)}, false))
-			stateExprs = append(stateExprs, "sum("+agg.InputExpression+")", "count("+agg.InputExpression+")")
-		} else if name == "sum" {
-			agg.StateSumColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_sum_sum_%d", i))
-			agg.StateCountColumn = materializedViewUniqueStateColumn(outputCols, fmt.Sprintf("__mo_mv_sum_count_%d", i))
-			stateCols = append(stateCols,
-				materializedViewStateColumn(agg.StateSumColumn, outputCols[i].Typ, true),
-				materializedViewStateColumn(agg.StateCountColumn, Type{Id: int32(types.T_int64)}, false))
-			stateExprs = append(stateExprs, "sum("+agg.InputExpression+")", "count("+agg.InputExpression+")")
-		}
-		if name == "min" || name == "max" {
-			spec.Strategy = "hybrid-affected-group"
-			needsAuxiliaryState = true
+			stateExprs = append(stateExprs, "sum("+input+")", "count("+input+")")
 		}
 		spec.Aggregates = append(spec.Aggregates, agg)
 	}
 	for _, group := range spec.Groups {
 		if group.OutputColumn == "" {
-			return "", nil, ""
+			return nil, nil, ""
 		}
 		for _, output := range outputCols {
 			if strings.EqualFold(output.Name, group.OutputColumn) && !materializedViewIncrementalGroupTypeSupported(output.Typ) {
@@ -293,15 +262,15 @@ func buildMaterializedViewIncrementalBranchPlan(
 				// serial_full uses binary equality. Do not admit a FAST group
 				// whose SQL equality is collation-aware until the transport and
 				// state key use the same collation key.
-				return "", nil, ""
+				return nil, nil, ""
 			}
 		}
 	}
-	if len(spec.Aggregates) == 0 && !selectDistinct {
-		return "", nil, ""
+	if !selectDistinct && len(spec.Groups) == len(clause.Exprs) {
+		return nil, nil, ""
 	}
-	if needsAuxiliaryState && len(stateTable) > 0 {
-		spec.StateTable = stateTable[0]
+	if spec.Strategy != "direct-delta" {
+		spec.StateTable = stateTable
 	}
 	spec.GroupKeyColumn = materializedViewUniqueStateColumn(outputCols, "__mo_mv_group_key")
 	stateCols = append(stateCols, materializedViewStateColumn(spec.GroupKeyColumn, Type{
@@ -323,13 +292,9 @@ func buildMaterializedViewIncrementalBranchPlan(
 	}
 	stateRefreshSQL, ok := materializedViewRefreshSQLWithStateForMode(stmt, stateExprs, spec.StateColumns, selectDistinct, groupExprLists)
 	if !ok {
-		return "", nil, ""
+		return nil, nil, ""
 	}
-	b, err := json.Marshal(spec)
-	if err != nil {
-		return "", nil, ""
-	}
-	return base64.StdEncoding.EncodeToString(b), stateCols, stateRefreshSQL
+	return &spec, stateCols, stateRefreshSQL
 }
 
 func materializedViewUnionAllClauses(stmt tree.SelectStatement) ([]*tree.SelectClause, bool) {
@@ -452,13 +417,12 @@ func materializedViewStateColumnsCompatible(left, right []*ColDef) bool {
 }
 
 func materializedViewIncrementalBranchesCompatible(left, right *materializedViewIncrementalDescription) bool {
-	if left == nil || right == nil || len(left.Groups) != len(right.Groups) ||
+	if left == nil || right == nil || left.Strategy != right.Strategy || len(left.Groups) != len(right.Groups) ||
 		len(left.Aggregates) != len(right.Aggregates) || left.StateTable != right.StateTable {
 		return false
 	}
 	for i := range left.Groups {
-		if left.Groups[i].OutputColumn != right.Groups[i].OutputColumn ||
-			left.Groups[i].NotNullable != right.Groups[i].NotNullable {
+		if left.Groups[i].OutputColumn != right.Groups[i].OutputColumn {
 			return false
 		}
 	}

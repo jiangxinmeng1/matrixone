@@ -59,7 +59,6 @@ const (
 	DefaultGCInterval             = time.Hour
 	DefaultGCTTL                  = time.Hour
 	DefaultSyncTaskInterval       = time.Second
-	DefaultChangePollInterval     = time.Second
 	DefaultFlushWatermarkInterval = time.Hour
 	DefaultFlushWatermarkTTL      = time.Hour
 	// Index jobs persist their watermark far more eagerly than the general job
@@ -79,7 +78,6 @@ type ISCPExecutorOption struct {
 	GCInterval             time.Duration
 	GCTTL                  time.Duration
 	SyncTaskInterval       time.Duration
-	ChangePollInterval     time.Duration
 	FlushWatermarkInterval time.Duration
 	FlushWatermarkTTL      time.Duration
 	// IndexFlushWatermarkInterval is the flush threshold for ConsumerType_IndexSync
@@ -156,9 +154,6 @@ func fillDefaultOption(option *ISCPExecutorOption) *ISCPExecutorOption {
 	if option.SyncTaskInterval == 0 {
 		option.SyncTaskInterval = DefaultSyncTaskInterval
 	}
-	if option.ChangePollInterval == 0 {
-		option.ChangePollInterval = min(DefaultChangePollInterval, option.SyncTaskInterval)
-	}
 	if option.FlushWatermarkInterval == 0 {
 		option.FlushWatermarkInterval = DefaultFlushWatermarkInterval
 	}
@@ -194,7 +189,6 @@ func NewISCPTaskExecutor(
 			zap.Any("gcInterval", option.GCInterval),
 			zap.Any("gcttl", option.GCTTL),
 			zap.Any("syncTaskInterval", option.SyncTaskInterval),
-			zap.Any("changePollInterval", option.ChangePollInterval),
 			zap.Any("flushWatermarkInterval", option.FlushWatermarkInterval),
 			zap.Any("indexFlushWatermarkInterval", option.IndexFlushWatermarkInterval),
 			zap.Any("retryTimes", option.RetryTimes),
@@ -519,8 +513,6 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 	defer exec.wg.Done()
 	syncTaskTrigger := time.NewTicker(exec.option.SyncTaskInterval)
 	defer syncTaskTrigger.Stop()
-	changePollTrigger := time.NewTicker(exec.option.ChangePollInterval)
-	defer changePollTrigger.Stop()
 	// The ticker serves every job class, so it must run at the SHORTEST threshold
 	// any class uses; a slower tick silently caps that class's freshness.
 	flushWatermarkTrigger := time.NewTicker(min(
@@ -533,7 +525,7 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 		case <-ctx.Done():
 			return
 		case <-syncTaskTrigger.C:
-			// apply iscp log
+			// Discover jobs and schedule one pass over dirty tables per sync interval.
 			from := exec.iscpLogWm.Next()
 			to := types.TimestampToTS(exec.txnEngine.LatestLogtailAppliedTime())
 			err := exec.applyISCPLog(ctx, from, to)
@@ -552,8 +544,6 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 				)
 				continue
 			}
-			exec.scheduleIterations(ctx, worker)
-		case <-changePollTrigger.C:
 			exec.scheduleIterations(ctx, worker)
 		case <-flushWatermarkTrigger.C:
 			err := exec.FlushWatermarkForAllTables(exec.option.FlushWatermarkTTL)

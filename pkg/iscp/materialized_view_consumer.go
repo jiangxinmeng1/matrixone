@@ -44,7 +44,6 @@ type MaterializedViewConsumer struct {
 	cnUUID      string
 	cnEngine    engine.Engine
 	cnTxnClient client.TxnClient
-	jobID       JobID
 	info        *ConsumerInfo
 }
 
@@ -73,7 +72,6 @@ func NewMaterializedViewConsumer(
 	cnUUID string,
 	cnEngine engine.Engine,
 	cnTxnClient client.TxnClient,
-	jobID JobID,
 	info *ConsumerInfo,
 ) (Consumer, error) {
 	if info == nil || info.DBName == "" || info.TableName == "" || info.MVReference == nil {
@@ -84,7 +82,7 @@ func NewMaterializedViewConsumer(
 	}
 	return &MaterializedViewConsumer{
 		cnUUID: cnUUID, cnEngine: cnEngine, cnTxnClient: cnTxnClient,
-		jobID: jobID, info: info,
+		info: info,
 	}, nil
 }
 
@@ -100,7 +98,7 @@ func (c *MaterializedViewConsumer) Consume(ctx context.Context, r DataRetriever)
 			return nil
 		} else {
 			metricv2.ISCPMaterializedViewRefreshDuration.WithLabelValues("incremental", "error").Observe(time.Since(started).Seconds())
-			if strings.EqualFold(c.info.RefreshMethod, "fast") || !materializedViewCanFallback(ctx, incrementalErr) {
+			if c.info.RefreshMethod != "force" || !materializedViewCanFallback(ctx, incrementalErr) {
 				return incrementalErr
 			}
 			metricv2.ISCPMaterializedViewFallback.Inc()
@@ -214,7 +212,7 @@ func RefreshMaterializedView(ctx context.Context, eng engine.Engine, service str
 		}
 	}
 	deleteColumn := catalog.FakePrimaryKeyColName
-	if materializedViewDeltaCanUpsert(incrementalDesc) {
+	if incrementalDesc != nil {
 		deleteColumn = incrementalDesc.GroupKeyColumn
 	}
 	deleteSQL := fmt.Sprintf("delete from %s where %s is not null", sqlquote.QualifiedIdent(info.DBName, info.TableName), sqlquote.Ident(deleteColumn))
@@ -249,7 +247,7 @@ func RefreshMaterializedView(ctx context.Context, eng engine.Engine, service str
 		// that same mapping to the derived refresh relation without rewriting
 		// aliases used by the original GROUP BY/HAVING or UNION branches.
 		refreshColumns := strings.Join(columns, ",")
-		if materializedViewDeltaCanUpsert(incrementalDesc) {
+		if incrementalDesc != nil {
 			insertSQL = fmt.Sprintf("insert into %s (%s) select %s from (%s) as `__mo_mv_refresh` (%s)", sqlquote.QualifiedIdent(info.DBName, info.TableName), strings.Join(columns, ","), strings.Join(selectColumns, ","), refreshSQL, refreshColumns)
 		} else {
 			columns = append(columns, sqlquote.Ident(catalog.FakePrimaryKeyColName))

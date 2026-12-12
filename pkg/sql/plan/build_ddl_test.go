@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"math"
 	"strconv"
@@ -2424,27 +2423,33 @@ func TestMaterializedViewAdmissionTracksAllInputs(t *testing.T) {
 	}
 }
 
-func TestMaterializedViewTimezoneJoinAdmissionSeesImplicitComparisons(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-		want bool
-	}{
-		{name: "using timestamp", sql: "select a.id from a join b using (ts)", want: true},
-		{name: "natural join", sql: "select a.id from a natural join b", want: true},
-		{name: "using non timestamp", sql: "select a.id from a join b using (id)", want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			selectStmt := stmt.(*tree.Select)
-			require.Equal(t, tc.want, materializedViewHasTimezoneSensitiveJoin(
-				selectStmt,
-				map[string]struct{}{"ts": {}},
-			))
-		})
+func TestMaterializedViewBoundTemporalExpressions(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
 	}
+	FindColumn(mock.ctxt.tables["nation"].Cols, "n_name").Typ = types.T_timestamp.ToType().PlanType()
+	region := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
+	region.Name = "region"
+	region.TblId = mock.ctxt.tables["region"].TblId
+	FindColumn(region.Cols, "n_name").Typ = types.T_datetime.ToType().PlanType()
+	mock.ctxt.tables["region"] = region
+
+	_, err := runOneStmt(mock, t,
+		"create materialized view mv_wildcard refresh complete on demand as "+
+			"select * from nation union all select * from region")
+	require.ErrorContains(t, err, "TIMESTAMP")
+
+	_, err = runOneStmt(mock, t,
+		"create materialized view mv_qualified refresh complete on demand as "+
+			"select d.n_name from nation t join region d on t.n_nationkey = d.n_regionkey")
+	require.NoError(t, err)
+
+	_, err = runOneStmt(mock, t,
+		"create materialized view mv_used refresh complete on demand as "+
+			"select t.n_name from nation t join region d on t.n_nationkey = d.n_regionkey")
+	require.ErrorContains(t, err, "TIMESTAMP")
 }
 
 func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) {
@@ -2476,7 +2481,7 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 			defer stmt.Free()
 			outputCols := make([]*ColDef, len(tc.outputs))
 			for i, name := range tc.outputs {
-				kind := types.T_float64 // aggregate output; not part of the state key
+				kind := types.T_int64
 				if name == "service" || name == "region" {
 					kind = types.T_varbinary
 				} else if name == "minute" {
@@ -2484,9 +2489,9 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 				}
 				outputCols[i] = &ColDef{Name: name, Typ: Type{Id: int32(kind)}}
 			}
-			spec, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputCols, "__state")
+			desc, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputCols, "__state")
 			assertSQL := strings.ReplaceAll(strings.ToLower(refreshSQL), "`", "")
-			require.Equal(t, tc.eligible, spec != "")
+			require.Equal(t, tc.eligible, desc != nil)
 			if !tc.eligible {
 				if tc.name == "inner join" {
 					require.Equal(t, "MV_FAST_UNSUPPORTED_JOIN_OR_MULTIPLE_SOURCES", materializedViewIncrementalUnsupportedReason(stmt.(*tree.Select)))
@@ -2495,10 +2500,6 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 				require.Empty(t, refreshSQL)
 				return
 			}
-			decoded, err := base64.StdEncoding.DecodeString(spec)
-			require.NoError(t, err)
-			var desc materializedViewIncrementalDescription
-			require.NoError(t, json.Unmarshal(decoded, &desc))
 			require.NotEmpty(t, desc.RowCountColumn)
 			require.Contains(t, assertSQL, "count(*)")
 			require.Equal(t, 2, desc.Version)
@@ -2511,7 +2512,7 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 				require.Contains(t, assertSQL, "count(duration)")
 			}
 			if tc.name == "min max" {
-				require.Equal(t, "hybrid-affected-group", desc.Strategy)
+				require.Equal(t, "hybrid-state", desc.Strategy)
 				require.Equal(t, "__state", desc.StateTable)
 				require.Equal(t, "min", desc.Aggregates[0].Kind)
 				require.Equal(t, "max", desc.Aggregates[1].Kind)
@@ -2532,12 +2533,12 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 			}
 			if tc.name == "having" {
 				require.Equal(t, "hybrid-affected-group", desc.Strategy)
-				require.Equal(t, "count(*) > 1", desc.Having)
+				require.Contains(t, assertSQL, "having count(*) > 1")
 				require.Equal(t, "__state", desc.StateTable)
 			}
 			if tc.name == "having-only-input" {
 				require.Equal(t, "hybrid-affected-group", desc.Strategy)
-				require.Equal(t, "sum(status) > 1", strings.ReplaceAll(desc.Having, "`", ""))
+				require.Contains(t, assertSQL, "having sum(status) > 1")
 				require.Equal(t, "__state", desc.StateTable)
 				require.Contains(t, desc.SourceColumns, "status")
 			}
@@ -2563,30 +2564,52 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 	}
 }
 
-func TestMaterializedViewIncrementalSpecPreservesGroupNullability(t *testing.T) {
+func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select service, count(*) requests from events group by service", 1)
+		"select distinct service, 42 tag from events", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	outputs := []*ColDef{
-		{Name: "service", Typ: Type{Id: int32(types.T_int64), NotNullable: true}},
-		{Name: "requests", Typ: Type{Id: int32(types.T_int64), NotNullable: true}},
+	outputCols := []*ColDef{
+		{Name: "service", Typ: Type{Id: int32(types.T_varchar)}},
+		{Name: "tag", Typ: Type{Id: int32(types.T_int64)}},
 	}
-	spec, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs)
-	require.NotEmpty(t, spec)
-	decoded, err := base64.StdEncoding.DecodeString(spec)
-	require.NoError(t, err)
-	var desc materializedViewIncrementalDescription
-	require.NoError(t, json.Unmarshal(decoded, &desc))
-	require.Len(t, desc.Groups, 1)
-	require.True(t, desc.Groups[0].NotNullable)
-	require.NotEmpty(t, desc.GroupKeyColumn)
-	require.Equal(t, []string{desc.GroupKeyColumn}, materializedViewIncrementalPrimaryKey(spec))
-	desc.Groups[0].NotNullable = false
-	decoded, err = json.Marshal(desc)
-	require.NoError(t, err)
-	require.Equal(t, []string{desc.GroupKeyColumn}, materializedViewIncrementalPrimaryKey(base64.StdEncoding.EncodeToString(decoded)))
+	spec, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(
+		stmt.(*tree.Select), outputCols, "__state")
+	require.Empty(t, spec)
+	require.Empty(t, stateCols)
+	require.Empty(t, refreshSQL)
+}
+
+func TestMaterializedViewRetractionStrategy(t *testing.T) {
+	for _, tc := range []struct {
+		expr     string
+		typ      types.T
+		strategy string
+	}{
+		{"sum(v)", types.T_int64, "direct-delta"},
+		{"avg(v)", types.T_decimal128, "direct-delta"},
+		{"sum(v)", types.T_float64, "hybrid-affected-group"},
+		{"avg(v * 1e0)", types.T_float64, "hybrid-affected-group"},
+		{"min(v)", types.T_int64, "hybrid-state"},
+	} {
+		t.Run(tc.expr+"_"+tc.typ.String(), func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+				"select k, "+tc.expr+" result from src group by k", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			outputs := []*ColDef{{Name: "k", Typ: Type{Id: int32(types.T_int64)}}, {Name: "result", Typ: Type{Id: int32(tc.typ)}}}
+			desc, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs, "__state")
+			require.NotNil(t, desc)
+			require.Equal(t, tc.strategy, desc.Strategy)
+			require.Equal(t, tc.strategy != "direct-delta", desc.StateTable != "")
+			if tc.strategy == "hybrid-affected-group" {
+				require.Empty(t, desc.Aggregates)
+				require.Len(t, desc.StateColumns, 2)
+			}
+			require.NotEmpty(t, desc.GroupKeyColumn)
+		})
+	}
 }
 
 func TestMaterializedViewAvgSumStateUsesAccumulatorWidth(t *testing.T) {
@@ -2603,13 +2626,13 @@ func TestMaterializedViewAvgSumStateUsesAccumulatorWidth(t *testing.T) {
 			{Name: "k", Typ: Type{Id: int32(types.T_int64)}},
 			{Name: "mean", Typ: Type{Id: int32(types.T_decimal128), Width: 5, Scale: 4}},
 		}
-		spec, stateCols, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs)
+		spec, stateCols, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs, "__state")
 		require.NotEmpty(t, spec)
 		require.GreaterOrEqual(t, stateCols[1].Typ.Width, int32(23))
 		require.Equal(t, int32(0), stateCols[1].Typ.Scale)
 		require.Equal(t, int32(types.T_decimal128), stateCols[1].Typ.Id)
 		outputs[1].Typ = Type{Id: int32(types.T_decimal256), Width: 65, Scale: 38}
-		fallback, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs)
+		fallback, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs, "__state")
 		require.Empty(t, fallback)
 	}
 }
@@ -2635,11 +2658,11 @@ func TestMaterializedViewIncrementalRejectsCollationAwareGroups(t *testing.T) {
 				{Name: "k", Typ: Type{Id: int32(types.T_varchar), Charset: uint32(tc.charset)}},
 				{Name: "c", Typ: Type{Id: int32(types.T_int64)}},
 			}
-			encoded, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs)
+			spec, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs, "__state")
 			if tc.want {
-				require.NotEmpty(t, encoded)
+				require.NotEmpty(t, spec)
 			} else {
-				require.Empty(t, encoded)
+				require.Empty(t, spec)
 			}
 		})
 	}
@@ -2647,8 +2670,8 @@ func TestMaterializedViewIncrementalRejectsCollationAwareGroups(t *testing.T) {
 		{Name: "k", Typ: Type{Id: int32(types.T_char), Charset: uint32(types.CharsetBinary)}},
 		{Name: "c", Typ: Type{Id: int32(types.T_int64)}},
 	}
-	encoded, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), charOutputs)
-	require.Empty(t, encoded, "CHAR has PAD SPACE equality even with a binary charset")
+	spec, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), charOutputs, "__state")
+	require.Empty(t, spec, "CHAR has PAD SPACE equality even with a binary charset")
 }
 
 func TestMaterializedViewIncrementalRejectsFloatingGroupKey(t *testing.T) {
@@ -2661,8 +2684,8 @@ func TestMaterializedViewIncrementalRejectsFloatingGroupKey(t *testing.T) {
 			{Name: "k", Typ: Type{Id: int32(kind)}},
 			{Name: "c", Typ: Type{Id: int32(types.T_int64)}},
 		}
-		encoded, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs)
-		require.Empty(t, encoded, "signed zero must not split a SQL group")
+		spec, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputs, "__state")
+		require.Empty(t, spec, "signed zero must not split a SQL group")
 	}
 }
 
@@ -2674,15 +2697,9 @@ func TestMaterializedViewSourceReferencesKeepSelfJoins(t *testing.T) {
 	refs, ok := materializedViewDefinitionSourceReferences(stmt.(*tree.Select))
 	require.True(t, ok)
 	require.Len(t, refs, 3)
-	sources, ok := materializedViewDefinitionSources(stmt.(*tree.Select), "db1")
+	sources, ok := bindMaterializedViewSources(stmt.(*tree.Select), "db1")
 	require.True(t, ok)
 	require.Len(t, sources, 2)
-	for _, source := range refs {
-		if source.SchemaName == "" {
-			source.SchemaName = tree.Identifier("db1")
-		}
-		source.ExplicitSchema = true
-	}
 	refreshSQL := materializedViewRefreshSQL(stmt.(*tree.Select))
 	require.Contains(t, refreshSQL, "db1")
 	require.Equal(t, 2, strings.Count(refreshSQL, "`db1`.`src`"))
@@ -2772,6 +2789,11 @@ func TestMaterializedViewIncrementalRejectsFloatingDistinctInput(t *testing.T) {
 			query := "select n_regionkey k, count(distinct n_name) c from nation group by n_regionkey"
 			_, err := runOneStmt(mock, t, "create materialized view mv_bad refresh fast on change as "+query)
 			require.ErrorContains(t, err, "MV_FAST_UNSUPPORTED_FLOAT_DISTINCT_KEY")
+			if kind == types.T_float64 {
+				_, err = runOneStmt(mock, t, "create materialized view mv_mixed refresh fast on change as "+
+					"select n_regionkey, sum(n_name) s, count(distinct n_nationkey) c from nation group by n_regionkey")
+				require.NoError(t, err)
+			}
 			p, err := runOneStmt(mock, t, "create materialized view mv_fallback refresh force on change as "+query)
 			require.NoError(t, err)
 			def := p.GetDdl().GetCreateView().GetTableDef()
@@ -2860,10 +2882,10 @@ func TestMaterializedViewUnionAllIncrementalPlan(t *testing.T) {
 		{Name: "requests", Typ: Type{Id: int32(types.T_int64)}},
 		{Name: "duration_sum", Typ: Type{Id: int32(types.T_int64)}},
 	}
-	query := "select service, count(*) requests, sum(duration) duration_sum from events group by service " +
-		"union all select region, count(*) rows_seen, sum(latency) latency_sum from archive group by region"
-	encoded, stateCols, refreshSQL := buildMaterializedViewIncrementalPlanForDatabase(parse(query), outputs, "obs", "__state")
-	require.NotEmpty(t, encoded)
+	query := "select service, count(*) requests, sum(duration) duration_sum from obs.events group by service " +
+		"union all select region, count(*) rows_seen, sum(latency) latency_sum from obs.archive group by region"
+	desc, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(parse(query), outputs, "__state")
+	require.NotNil(t, desc)
 	require.NotEmpty(t, stateCols)
 	assertSQL := strings.ReplaceAll(refreshSQL, "`", "")
 	require.Contains(t, assertSQL, "serial_full(1, service)")
@@ -2873,10 +2895,6 @@ func TestMaterializedViewUnionAllIncrementalPlan(t *testing.T) {
 	require.NoError(t, err)
 	reparsed.Free()
 
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
-	require.NoError(t, err)
-	var desc materializedViewIncrementalDescription
-	require.NoError(t, json.Unmarshal(decoded, &desc))
 	require.Equal(t, 3, desc.Version)
 	require.Equal(t, "union-all", desc.Strategy)
 	require.Len(t, desc.Branches, 2)
@@ -2888,13 +2906,13 @@ func TestMaterializedViewUnionAllIncrementalPlan(t *testing.T) {
 	require.Equal(t, "service", desc.Branches[1].Description.Groups[0].OutputColumn)
 	require.Equal(t, "requests", desc.Branches[1].Description.Aggregates[0].OutputColumn)
 
-	encoded, _, _ = buildMaterializedViewIncrementalPlanForDatabase(parse(strings.Replace(query, "union all", "union distinct", 1)), outputs, "obs", "__state")
-	require.Empty(t, encoded)
-	encoded, _, _ = buildMaterializedViewIncrementalPlanForDatabase(parse(
-		"select service, count(*) requests, sum(duration) duration_sum from events group by service "+
-			"union all select region, sum(latency) rows_seen, sum(latency) latency_sum from archive group by region",
-	), outputs, "obs", "__state")
-	require.Empty(t, encoded, "branches with incompatible aggregate state must not use FAST")
+	desc, _, _ = buildMaterializedViewIncrementalPlan(parse(strings.Replace(query, "union all", "union distinct", 1)), outputs, "__state")
+	require.Empty(t, desc)
+	desc, _, _ = buildMaterializedViewIncrementalPlan(parse(
+		"select service, count(*) requests, sum(duration) duration_sum from obs.events group by service "+
+			"union all select region, sum(latency) rows_seen, sum(latency) latency_sum from obs.archive group by region",
+	), outputs, "__state")
+	require.Empty(t, desc, "branches with incompatible aggregate state must not use FAST")
 }
 
 func TestMaterializedViewIncrementalExpressionAndAdmissionCoverage(t *testing.T) {
@@ -3000,7 +3018,7 @@ func TestMaterializedViewIncrementalExpressionAndAdmissionCoverage(t *testing.T)
 	}
 
 	require.Equal(t, "MV_FAST_INVALID_DEFINITION", materializedViewIncrementalUnsupportedReason(nil))
-	_, _, _ = buildMaterializedViewIncrementalPlan(nil, nil)
+	_, _, _ = buildMaterializedViewIncrementalPlan(nil, nil, "__state")
 	for _, query := range []string{
 		"select k from t",
 		"select distinct k from t group by k",
@@ -3020,8 +3038,8 @@ func TestMaterializedViewIncrementalExpressionAndAdmissionCoverage(t *testing.T)
 			}
 			outputs[i] = &ColDef{Name: name, Typ: Type{Id: int32(types.T_int64)}}
 		}
-		encoded, _, refresh := buildMaterializedViewIncrementalPlan(stmt, outputs)
-		require.Empty(t, encoded, query)
+		spec, _, refresh := buildMaterializedViewIncrementalPlan(stmt, outputs, "__state")
+		require.Empty(t, spec, query)
 		require.Empty(t, refresh, query)
 	}
 
@@ -3036,8 +3054,8 @@ func TestMaterializedViewIncrementalExpressionAndAdmissionCoverage(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			copyStmt := *valid
 			mutate(&copyStmt)
-			encoded, _, refresh := buildMaterializedViewIncrementalPlan(&copyStmt, validOutputs)
-			require.Empty(t, encoded)
+			spec, _, refresh := buildMaterializedViewIncrementalPlan(&copyStmt, validOutputs, "__state")
+			require.Empty(t, spec)
 			require.Empty(t, refresh)
 		})
 	}
@@ -3062,8 +3080,8 @@ func TestMaterializedViewIncrementalExpressionAndAdmissionCoverage(t *testing.T)
 			copyClause := *(valid.Select.(*tree.SelectClause))
 			copyStmt.Select = &copyClause
 			mutate(&copyClause)
-			encoded, _, refresh := buildMaterializedViewIncrementalPlan(&copyStmt, validOutputs)
-			require.Empty(t, encoded)
+			spec, _, refresh := buildMaterializedViewIncrementalPlan(&copyStmt, validOutputs, "__state")
+			require.Empty(t, spec)
 			require.Empty(t, refresh)
 		})
 	}
@@ -3128,11 +3146,11 @@ func TestMaterializedViewIncrementalPlannerHelpers(t *testing.T) {
 		Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("custom")),
 	}))
 
-	encoded, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(stmt, cols)
-	require.NotEmpty(t, encoded)
+	spec, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(stmt, cols, "__state")
+	require.NotEmpty(t, spec)
 	require.NotEmpty(t, stateCols)
 	require.NotEmpty(t, refreshSQL)
-	require.Equal(t, []string{"__mo_mv_group_key"}, materializedViewIncrementalPrimaryKey(encoded))
+	require.Equal(t, "__mo_mv_group_key", spec.GroupKeyColumn)
 	require.Equal(t, "__mo_mv_group_key_1", materializedViewUniqueStateColumn(
 		[]*ColDef{{Name: "__mo_mv_group_key"}}, "__mo_mv_group_key"))
 	state := materializedViewStateColumn("state", Type{Id: int32(types.T_int64)}, true)

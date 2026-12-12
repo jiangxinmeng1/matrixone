@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"fmt"
 	"iter"
 	"path"
@@ -2266,13 +2265,8 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 	if err != nil {
 		return nil, err
 	}
-	if stmt.Materialized {
-		if creationContext.GetLowerCaseTableNames() == 0 {
-			return nil, moerr.NewNotSupported(creationContext.GetContext(), "materialized views do not support lower_case_table_names=0")
-		}
-		if err := validateMaterializedViewTimezoneColumns(creationContext, stmt.AsSource); err != nil {
-			return nil, err
-		}
+	if stmt.Materialized && creationContext.GetLowerCaseTableNames() == 0 {
+		return nil, moerr.NewNotSupported(creationContext.GetContext(), "materialized views do not support lower_case_table_names=0")
 	}
 	// Column inference binds and rewrites the SELECT tree in place. Materialized
 	// view admission and refresh SQL must inspect the original AST, so keep the
@@ -2495,21 +2489,6 @@ func materializedViewRefreshSQL(stmt *tree.Select) string {
 	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
 }
 
-func materializedViewIncrementalPrimaryKey(encoded string) []string {
-	if encoded == "" {
-		return nil
-	}
-	b, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil
-	}
-	var desc materializedViewIncrementalDescription
-	if json.Unmarshal(b, &desc) != nil || desc.GroupKeyColumn == "" {
-		return nil
-	}
-	return []string{desc.GroupKeyColumn}
-}
-
 func isMaterializedViewStar(expr tree.Expr) bool {
 	name, ok := expr.(*tree.UnresolvedName)
 	if ok {
@@ -2590,7 +2569,8 @@ func materializedViewSourceTables(expr tree.TableExpr) ([]*tree.TableName, bool)
 
 const materializedViewMaxDirectInputs = mvdefinition.MaxSources
 
-func materializedViewDefinitionSources(stmt *tree.Select, defaultDB string) ([]*tree.TableName, bool) {
+// Qualify every occurrence in the defining query, but schedule each source once.
+func bindMaterializedViewSources(stmt *tree.Select, defaultDB string) ([]*tree.TableName, bool) {
 	references, ok := materializedViewDefinitionSourceReferences(stmt)
 	if !ok {
 		return nil, false
@@ -2598,11 +2578,11 @@ func materializedViewDefinitionSources(stmt *tree.Select, defaultDB string) ([]*
 	sources := make([]*tree.TableName, 0, len(references))
 	seen := make(map[string]struct{}, len(references))
 	for _, source := range references {
-		dbName := string(source.SchemaName)
-		if dbName == "" {
-			dbName = defaultDB
+		if source.SchemaName == "" {
+			source.SchemaName = tree.Identifier(defaultDB)
 		}
-		key := strings.ToLower(dbName) + "\x00" + strings.ToLower(string(source.ObjectName))
+		source.ExplicitSchema = true
+		key := materializedViewSourceKey(string(source.SchemaName), string(source.ObjectName))
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -7194,20 +7174,22 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 		}
 	}
 
-	dropTable.IndexTableNames = make([]string, 0)
-	if tableDef.Indexes != nil {
-		for _, indexdef := range tableDef.Indexes {
-			if indexdef.TableExist {
-				dropTable.IndexTableNames = append(dropTable.IndexTableNames, indexdef.IndexTableName)
-			}
-		}
-	}
-
+	dropTable.IndexTableNames = dropIndexTableNames(tableDef)
 	dropTable.TableDef = tableDef
 	if !tableDef.IsTemporary {
 		dropTable.UpdateFkSqls = []string{getSqlForDeleteTable(dropTable.Database, dropTable.Table)}
 	}
 	return dropTable, nil
+}
+
+func dropIndexTableNames(def *TableDef) []string {
+	var names []string
+	for _, index := range def.Indexes {
+		if index.TableExist {
+			names = append(names, index.IndexTableName)
+		}
+	}
+	return names
 }
 
 func buildDropView(stmt *tree.DropView, ctx CompilerContext) (*Plan, error) {
@@ -7240,10 +7222,16 @@ func buildDropView(stmt *tree.DropView, ctx CompilerContext) (*Plan, error) {
 			return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
 		}
 	} else {
-		if stmt.Materialized && !IsMaterializedViewTableDef(tableDef) {
-			return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
-		}
-		if !stmt.Materialized && tableDef.ViewSql == nil {
+		if stmt.Materialized {
+			if !IsMaterializedViewTableDef(tableDef) {
+				return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
+			}
+			if err := validateTableIndexDefinitions(tableDef); err != nil {
+				return nil, err
+			}
+			dropTable.TableId = tableDef.TblId
+			dropTable.IndexTableNames = dropIndexTableNames(tableDef)
+		} else if tableDef.ViewSql == nil {
 			if !dropTable.IfExists {
 				return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
 			}

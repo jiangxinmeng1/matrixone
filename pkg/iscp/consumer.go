@@ -42,7 +42,7 @@ func NewConsumer(
 		return NewIndexConsumer(cnUUID, cnEngine, cnTxnClient, tableDef, jobID, info)
 	}
 	if info.ConsumerType == int8(ConsumerType_MaterializedView) {
-		return NewMaterializedViewConsumer(cnUUID, cnEngine, cnTxnClient, jobID, info)
+		return NewMaterializedViewConsumer(cnUUID, cnEngine, cnTxnClient, info)
 	}
 	return nil, moerr.NewNotSupportedf(context.Background(), "unsupported ISCP consumer type %d", info.ConsumerType)
 

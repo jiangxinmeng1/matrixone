@@ -195,7 +195,11 @@ func (c *Compile) validateMaterializedViewReads() error {
 // Read the owning definitions, including ON DEMAND views which have no ISCP
 // job. No source-side count or dependency cache can outlive its target.
 func (c *Compile) hasMaterializedViewDependent(accountID uint32, sourceID uint64) (bool, error) {
-	result, err := c.runSqlWithResult(fmt.Sprintf("SELECT reldatabase,relname FROM mo_catalog.mo_tables WHERE account_id=%d AND relkind='v'", accountID), int32(accountID))
+	// Exclude ordinary views before opening relations. The property name
+	// only narrows candidates, the decoded source ID below decides ownership.
+	query := fmt.Sprintf("SELECT reldatabase,relname FROM mo_catalog.mo_tables WHERE account_id=%d AND relkind='v' AND instr(`constraint`, '%s') > 0",
+		accountID, mvdefinition.Property)
+	result, err := c.runSqlWithResult(query, int32(accountID))
 	if err != nil {
 		return false, err
 	}

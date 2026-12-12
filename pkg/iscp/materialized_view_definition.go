@@ -39,7 +39,6 @@ func MaterializedViewInfo(d *mvdefinition.Definition) (*ConsumerInfo, error) {
 		info.SrcTables = append(info.SrcTables, TableInfo{DBName: source.Database, DBID: source.DatabaseID, TableName: source.Name, TableID: source.ID})
 	}
 	info.SrcTable = info.SrcTables[0]
-	info.SourceSQL = sqlquote.QualifiedIdent(info.SrcTable.DBName, info.SrcTable.TableName)
 	return info, nil
 }
 

@@ -285,13 +285,10 @@ type ConsumerInfo struct {
 	SrcTables  []TableInfo
 	InitSQL    string
 	RefreshSQL string
-	SourceSQL  string
 	// IncrementalSpec is a planner-produced JSON description for the
 	// supported direct-column aggregate subset. Empty means full refresh.
 	IncrementalSpec string
-	// RefreshMethod is force, fast, or complete. Empty is the legacy force
-	// behavior, which attempts an incremental tail and falls back to a full
-	// refresh when necessary.
+	// Only an explicit FORCE policy permits complete refresh after a failed delta.
 	RefreshMethod string
 }
 

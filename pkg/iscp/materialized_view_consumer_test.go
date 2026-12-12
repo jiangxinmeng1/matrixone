@@ -94,12 +94,12 @@ func encodeMaterializedViewIncrementalDescription(t *testing.T, desc incremental
 }
 
 func TestNewMaterializedViewConsumerValidatesSpec(t *testing.T) {
-	_, err := NewMaterializedViewConsumer("", nil, nil, JobID{}, nil)
+	_, err := NewMaterializedViewConsumer("", nil, nil, nil)
 	require.Error(t, err)
 
 	info := &ConsumerInfo{DBName: "db", TableName: "mv", RefreshSQL: "select count(*) from events"}
 	newMVTestCatalog(t, info)
-	consumer, err := NewMaterializedViewConsumer("", nil, nil, JobID{}, info)
+	consumer, err := NewMaterializedViewConsumer("", nil, nil, info)
 	require.NoError(t, err)
 	require.IsType(t, &MaterializedViewConsumer{}, consumer)
 }
@@ -240,8 +240,8 @@ func TestRefreshIncrementalMaterializedViewAtBoundary(t *testing.T) {
 	t.Cleanup(func() { ExecWithResult = oldExec })
 
 	desc := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
-		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
+		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 		StateColumns: []string{"__row_count", "__group_key"},
@@ -265,8 +265,8 @@ func TestMaterializedViewConsumerFullRefreshLifecycle(t *testing.T) {
 	t.Cleanup(func() { ExecWithResult = oldExec })
 
 	fallbackSpec := encodeMaterializedViewIncrementalDescription(t, incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
-		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
+		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 		StateColumns: []string{"__row_count", "__group_key"},
@@ -325,10 +325,10 @@ func TestMaterializedViewIncrementalSourceFailureBoundaries(t *testing.T) {
 	stubTxn := stubIndexConsumerTxnRunner()
 	t.Cleanup(stubTxn.Reset)
 	desc := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "srcdb", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
 		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
-		RowCountColumn: "__row_count", StateColumns: []string{"__row_count"},
+		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count", StateColumns: []string{"__row_count", "__group_key"},
 	}
 	sourceErr := errors.New("source unavailable")
 
@@ -399,7 +399,7 @@ func TestMaterializedViewIncrementalSourceFailureBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			consumer := &MaterializedViewConsumer{
-				cnUUID: "cn", cnEngine: tc.setup(ctrl), jobID: JobID{DBName: "srcdb", TableName: "events"},
+				cnUUID: "cn", cnEngine: tc.setup(ctrl),
 				info: &ConsumerInfo{
 					DBName: "db", TableName: "mv", IncrementalSpec: encodeMaterializedViewIncrementalDescription(t, desc),
 				},
@@ -534,8 +534,8 @@ func TestMaterializedViewConsumerAppliesInsertAndDeleteTail(t *testing.T) {
 	atomicDelete.Rows.Set(AtomicBatchRow{Pk: []byte("delete"), Src: deleteBat})
 
 	desc := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service", "value"},
-		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "srcdb", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service", "value"},
+		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 		StateColumns: []string{"__row_count", "__group_key"},
@@ -552,10 +552,10 @@ func TestMaterializedViewConsumerAppliesInsertAndDeleteTail(t *testing.T) {
 		from: types.BuildTS(10, 0), to: types.BuildTS(30, 0),
 	}
 	consumer := &MaterializedViewConsumer{
-		cnUUID: service, jobID: JobID{DBName: "srcdb", TableName: "events"},
+		cnUUID: service,
 		info: &ConsumerInfo{
 			DBName: "db", TableName: "mv", Columns: []string{"service", "requests"},
-			SourceSQL: "events", RefreshSQL: "select service, count(*) requests from events group by service",
+			RefreshSQL:      "select service, count(*) requests from events group by service",
 			IncrementalSpec: encodeMaterializedViewIncrementalDescription(t, desc), RefreshMethod: "fast",
 			SrcTables: []TableInfo{{DBName: "srcdb", TableName: "events"}},
 		},
@@ -599,7 +599,7 @@ func TestMaterializedViewConsumerRoutesUnionAllTailBySource(t *testing.T) {
 		return &incrementalDescription{
 			Version: 3, Strategy: "direct-delta", BranchID: id,
 			SourceDatabase: db, SourceTable: table, SourceAlias: "e", SourceColumns: []string{"service"},
-			Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+			Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 			Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 			GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 			StateColumns: []string{"__row_count", "__group_key"},
@@ -630,7 +630,7 @@ func TestMaterializedViewConsumerRoutesUnionAllTailBySource(t *testing.T) {
 		cnUUID: service,
 		info: &ConsumerInfo{
 			DBName: "db", TableName: "mv", Columns: []string{"service", "requests"},
-			SourceSQL: "events", RefreshSQL: "select service, count(*) requests from obs.events group by service union all select service, count(*) requests from cold.archive group by service",
+			RefreshSQL:      "select service, count(*) requests from obs.events group by service union all select service, count(*) requests from cold.archive group by service",
 			IncrementalSpec: encodeMaterializedViewIncrementalDescription(t, desc), RefreshMethod: "fast",
 			SrcTables: []TableInfo{{DBName: "obs", TableName: "events", TableID: 11}, {DBName: "cold", TableName: "archive", TableID: 22}},
 		},
@@ -714,8 +714,8 @@ func TestMaterializedViewForceResourceFailureDoesNotFullRefresh(t *testing.T) {
 	stubTxn := stubIndexConsumerTxnRunner()
 	t.Cleanup(stubTxn.Reset)
 	desc := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
-		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
+		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 		StateColumns: []string{"__row_count", "__group_key"},
@@ -765,7 +765,7 @@ func TestMaterializedViewForceResourceFailureDoesNotFullRefresh(t *testing.T) {
 			})
 			catalog.stubTransactions(t, nil)
 			consumer := &MaterializedViewConsumer{
-				cnUUID: service, cnEngine: catalog, jobID: JobID{DBName: "db", TableName: "events"}, info: info,
+				cnUUID: service, cnEngine: catalog, info: info,
 			}
 			r := &materializedViewBoundaryRetriever{
 				MockRetriever: MockRetriever{dtype: ISCPDataType_Tail, insertBatch: atomicInsert},

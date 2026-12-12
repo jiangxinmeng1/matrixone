@@ -33,7 +33,6 @@ type Aggregate struct {
 type Group struct {
 	Expression   string `json:"expression"`
 	OutputColumn string `json:"output_column"`
-	NotNullable  bool   `json:"not_nullable,omitempty"`
 }
 
 type Incremental struct {
@@ -42,10 +41,9 @@ type Incremental struct {
 	SourceAlias    string      `json:"source_alias"`
 	SourceColumns  []string    `json:"source_columns"`
 	Filter         string      `json:"filter,omitempty"`
-	Having         string      `json:"having,omitempty"`
 	Groups         []Group     `json:"groups"`
 	Aggregates     []Aggregate `json:"aggregates"`
-	GroupKeyColumn string      `json:"group_key_column,omitempty"`
+	GroupKeyColumn string      `json:"group_key_column"`
 	RowCountColumn string      `json:"row_count_column"`
 	StateColumns   []string    `json:"state_columns"`
 	StateTable     string      `json:"state_table,omitempty"`
@@ -53,6 +51,14 @@ type Incremental struct {
 	SourceDatabase string      `json:"source_database,omitempty"`
 	SourceTable    string      `json:"source_table,omitempty"`
 	Branches       []Branch    `json:"branches,omitempty"`
+}
+
+// RebuildGroups reports whether a leaf needs a boundary read for this batch.
+// HAVING and floating aggregates depend on the entire group. MIN/MAX
+// can merge new values directly, but cannot retract an old extremum.
+func (d *Incremental) RebuildGroups(deleting bool) bool {
+	return d.Strategy == "hybrid-affected-group" || deleting && d.Strategy == "hybrid-state" &&
+		slices.ContainsFunc(d.Aggregates, func(a Aggregate) bool { return a.Kind == "min" || a.Kind == "max" })
 }
 
 type Branch struct {
@@ -71,9 +77,6 @@ func DecodeIncremental(encoded string) (*Incremental, error) {
 	if err := json.Unmarshal(b, &desc); err != nil {
 		return nil, Invalid("invalid materialized view incremental specification: %v", err)
 	}
-	if desc.Version < 2 || desc.Version > 3 {
-		return nil, Invalid("unsupported materialized view incremental specification version %d", desc.Version)
-	}
 	if err := validateIncremental(&desc, false); err != nil {
 		return nil, err
 	}
@@ -81,19 +84,23 @@ func DecodeIncremental(encoded string) (*Incremental, error) {
 }
 
 func validateIncremental(desc *Incremental, nested bool) error {
-	if desc == nil || desc.Version < 2 || desc.Version > 3 {
-		return Invalid("incomplete materialized view incremental specification")
+	version := 2
+	if nested || desc.Strategy == "union-all" {
+		version = 3
+	}
+	if desc.Version != version {
+		return Invalid("unsupported materialized view incremental specification version %d", desc.Version)
 	}
 	if desc.Strategy == "union-all" {
-		if nested || desc.Version != 3 || len(desc.Branches) < 2 || len(desc.Branches) > MaxSources || desc.GroupKeyColumn == "" ||
+		if nested || len(desc.Branches) < 2 || len(desc.Branches) > MaxSources || desc.GroupKeyColumn == "" ||
 			desc.RowCountColumn == "" || len(desc.StateColumns) == 0 {
 			return Invalid("invalid materialized view UNION ALL incremental specification")
 		}
 		branchIDs := make(map[int]struct{}, len(desc.Branches))
 		for _, item := range desc.Branches {
 			branch := item.Description
-			if branch == nil || branch.BranchID <= 0 || branch.SourceDatabase == "" || branch.SourceTable == "" ||
-				branch.GroupKeyColumn != desc.GroupKeyColumn || branch.RowCountColumn != desc.RowCountColumn ||
+			if branch == nil || branch.BranchID <= 0 ||
+				branch.StateTable != desc.StateTable || branch.GroupKeyColumn != desc.GroupKeyColumn || branch.RowCountColumn != desc.RowCountColumn ||
 				!slices.Equal(branch.StateColumns, desc.StateColumns) {
 				return Invalid("invalid materialized view UNION ALL branch specification")
 			}
@@ -110,10 +117,17 @@ func validateIncremental(desc *Incremental, nested bool) error {
 	if desc.Strategy != "direct-delta" && desc.Strategy != "hybrid-state" && desc.Strategy != "hybrid-affected-group" {
 		return Invalid("unsupported materialized view incremental strategy")
 	}
+	if (desc.Strategy == "direct-delta") != (desc.StateTable == "") {
+		return Invalid("invalid materialized view auxiliary state for %s", desc.Strategy)
+	}
+	if desc.Strategy == "hybrid-affected-group" && len(desc.Aggregates) != 0 {
+		return Invalid("a materialized view group rebuild cannot have delta accumulators")
+	}
 	if len(desc.Branches) != 0 {
 		return Invalid("nested materialized view incremental branches are not supported")
 	}
-	if desc.SourceAlias == "" || len(desc.SourceColumns) == 0 || len(desc.Groups) == 0 ||
+	if desc.SourceDatabase == "" || desc.SourceTable == "" || desc.SourceAlias == "" || len(desc.SourceColumns) == 0 ||
+		desc.GroupKeyColumn == "" || len(desc.Groups) == 0 ||
 		desc.RowCountColumn == "" || len(desc.StateColumns) == 0 {
 		return Invalid("incomplete materialized view incremental specification")
 	}
@@ -123,33 +137,32 @@ func validateIncremental(desc *Incremental, nested bool) error {
 		}
 	}
 	for _, agg := range desc.Aggregates {
+		if !strings.HasSuffix(agg.Kind, "_distinct") && agg.StateIndex != 0 {
+			return Invalid("unexpected materialized view aggregate state index")
+		}
 		switch agg.Kind {
 		case "count_star":
 		case "count_column":
 			if agg.InputExpression == "" {
 				return Invalid("incremental COUNT requires an input")
 			}
-		case "sum":
-			if agg.InputExpression == "" || agg.StateCountColumn == "" {
-				return Invalid("incremental SUM requires input and state")
-			}
-			if desc.GroupKeyColumn != "" && agg.StateSumColumn == "" {
-				return Invalid("incremental SUM with a group key requires sum state")
-			}
-		case "avg":
+		case "sum", "avg":
 			if agg.InputExpression == "" || agg.StateSumColumn == "" || agg.StateCountColumn == "" {
-				return Invalid("incremental AVG requires input and state")
+				return Invalid("incremental %s requires input and state", strings.ToUpper(agg.Kind))
 			}
 		case "min", "max":
 			if agg.InputExpression == "" {
 				return Invalid("incremental %s requires an input", strings.ToUpper(agg.Kind))
 			}
+			if desc.StateTable == "" {
+				return Invalid("incremental %s requires group state", strings.ToUpper(agg.Kind))
+			}
 		case "count_distinct":
-			if desc.Version < 2 || desc.StateTable == "" || agg.InputExpression == "" || agg.StateIndex <= 0 {
+			if desc.StateTable == "" || agg.InputExpression == "" || agg.StateIndex <= 0 {
 				return Invalid("incremental COUNT(DISTINCT) requires versioned auxiliary state")
 			}
 		case "sum_distinct", "avg_distinct":
-			if desc.Version < 2 || desc.StateTable == "" || agg.InputExpression == "" || agg.StateIndex <= 0 || agg.StateSumColumn == "" || agg.StateCountColumn == "" {
+			if desc.StateTable == "" || agg.InputExpression == "" || agg.StateIndex <= 0 || agg.StateSumColumn == "" || agg.StateCountColumn == "" {
 				return Invalid("incremental %s(DISTINCT) requires versioned auxiliary state", strings.ToUpper(strings.TrimSuffix(agg.Kind, "_distinct")))
 			}
 		default:

@@ -187,8 +187,8 @@ func TestMaterializedViewForceFallbackRequiresKnownRollback(t *testing.T) {
 			info := &ConsumerInfo{DBName: "db", TableName: "mv", RefreshMethod: "force",
 				RefreshSQL: "select service, count(*) requests from db.events group by service",
 				IncrementalSpec: encodeMaterializedViewIncrementalDescription(t, incrementalDescription{
-					Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
-					Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+					Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
+					Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 					Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 					GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 					StateColumns: []string{"__row_count", "__group_key"},
@@ -214,7 +214,7 @@ func TestMaterializedViewForceFallbackRequiresKnownRollback(t *testing.T) {
 					}
 					return nil
 				}}, from: types.BuildTS(10, 0), to: types.BuildTS(20, 0)}
-			consumer := &MaterializedViewConsumer{cnEngine: catalog, info: info, jobID: JobID{DBName: "db", TableName: "events"}}
+			consumer := &MaterializedViewConsumer{cnEngine: catalog, info: info}
 			err := consumer.Consume(t.Context(), r)
 			require.Equal(t, tc.wantTransactions, transactions)
 			if tc.wantTransactions == 2 {

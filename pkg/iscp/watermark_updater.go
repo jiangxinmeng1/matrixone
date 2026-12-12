@@ -55,7 +55,7 @@ func MarshalJobSpec(jobSpec *JobSpec) (string, error) {
 		}
 		// The catalog definition is the only authority for refresh SQL and state.
 		wire := *jobSpec
-		wire.RefreshSQL, wire.SourceSQL, wire.IncrementalSpec, wire.RefreshMethod = "", "", "", ""
+		wire.RefreshSQL, wire.IncrementalSpec, wire.RefreshMethod = "", "", ""
 		wire.Columns = nil
 		jobSpec = &wire
 	} else if jobSpec.MVReference != nil {

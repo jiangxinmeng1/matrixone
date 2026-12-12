@@ -4758,6 +4758,10 @@ func (c *Compile) deleteRolePrivilegesForDroppedRelation(objectID uint64) error 
 	)
 }
 
+func (c *Compile) deleteTableIndexMetadata(tableID uint64) error {
+	return c.runSqlWithOptions(fmt.Sprintf(deleteMoIndexesWithTableIdFormat, tableID), executor.StatementOption{}.WithDisableLog())
+}
+
 func (c *Compile) dropIndexChildRelation(
 	database engine.Database,
 	relationName string,
@@ -5317,6 +5321,11 @@ func (s *Scope) dropTableSingleResolved(
 				if stateErr = lockMoTable(c, dbName, stateTable, lock.LockMode_Exclusive); stateErr != nil {
 					return stateErr
 				}
+				if !databaseOwnsIndexCatalogCleanup {
+					if stateErr = c.deleteTableIndexMetadata(d.State.ID); stateErr != nil {
+						return stateErr
+					}
+				}
 				if stateErr = dbSource.Delete(c.proc.Ctx, stateTable); stateErr != nil {
 					return stateErr
 				}
@@ -5343,15 +5352,12 @@ func (s *Scope) dropTableSingleResolved(
 	// memory) until the 5-min VectorIndexCacheTTL sweep.
 	dispatchPluginDropIndexes(s, c, dbSource, dbName, tblName, rel.GetTableDef(c.proc.Ctx), "")
 
-	// delete all index objects record of the table in mo_catalog.mo_indexes
-	if !databaseOwnsIndexCatalogCleanup && !qry.IsView && qry.Database != catalog.MO_CATALOG && qry.Table != catalog.MO_INDEXES {
-		if qry.GetTableDef().Pkey != nil || len(qry.GetTableDef().Indexes) > 0 {
-			deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdFormat, qry.GetTableDef().TblId)
-			if err = c.runSqlWithOptions(
-				deleteSql, executor.StatementOption{}.WithDisableLog(),
-			); err != nil {
-				return err
-			}
+	// A materialized view owns secondary indexes just like a table. Only
+	// ordinary tables publish their primary key in the index catalog.
+	hasIndexMetadata := (!isView && qry.GetTableDef().GetPkey() != nil) || len(qry.GetTableDef().GetIndexes()) > 0
+	if !databaseOwnsIndexCatalogCleanup && hasIndexMetadata && dbName != catalog.MO_CATALOG && tblName != catalog.MO_INDEXES {
+		if err = c.deleteTableIndexMetadata(droppedRelationID); err != nil {
+			return err
 		}
 	}
 

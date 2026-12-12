@@ -19,11 +19,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -128,7 +126,7 @@ func TestMaterializedViewDeletedHistoricalJSONDelta(t *testing.T) {
 	typ := types.T_json.ToType()
 	desc := &incrementalDescription{SourceColumns: []string{"payload"}}
 	cte, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&typ},
-		[]materializedViewSignedRow{{values: map[string]any{"payload": deleted[0][0]}, sign: -1}})
+		[]materializedViewChangeRow{{Values: map[string]any{"payload": deleted[0][0]}}})
 	require.NoError(t, err)
 	require.Contains(t, cte, "O\\'Reilly")
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "WITH "+cte+" SELECT * FROM src", 1)
@@ -154,11 +152,13 @@ func TestMaterializedViewDeltaSQLIsBatchedAndReparseable(t *testing.T) {
 	floatType, datetimeType := types.T_float64.ToType(), types.T_datetime.ToTypeWithScale(6)
 	regionType, serviceType, statusType := types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()
 	columnTypes := []*types.Type{&floatType, &datetimeType, &regionType, &serviceType, &statusType}
-	rows := []materializedViewSignedRow{
-		{values: map[string]any{"duration": 10.0, "event_ts": types.DatetimeFromClock(2026, 8, 20, 10, 1, 2, 0), "region": []byte("us"), "service": []byte("api"), "status": int64(503)}, sign: 1},
-		{values: map[string]any{"duration": 5.0, "event_ts": types.DatetimeFromClock(2026, 8, 20, 10, 1, 30, 0), "region": []byte("us"), "service": []byte("api"), "status": int64(200)}, sign: -1},
+	rows := []materializedViewChangeRow{
+		{Values: map[string]any{"duration": 10.0, "event_ts": types.DatetimeFromClock(2026, 8, 20, 10, 1, 2, 0), "region": []byte("us"), "service": []byte("api"), "status": int64(503)}},
+		{Values: map[string]any{"duration": 5.0, "event_ts": types.DatetimeFromClock(2026, 8, 20, 10, 1, 30, 0), "region": []byte("us"), "service": []byte("api"), "status": int64(200)}},
 	}
-	cte, err := materializedViewDeltaCTE(t.Context(), desc, columnTypes, rows)
+	source, err := materializedViewDeltaSourceCTE(t.Context(), desc, columnTypes, rows)
+	desc.GroupKeyColumn = "__group_key"
+	cte := "WITH " + source + materializedViewDeltaUpsertSQL(desc, sqlquote.QualifiedIdent("obs", "mv"), false)
 	require.NoError(t, err)
 	require.Equal(t, 2, strings.Count(cte, "ROW("))
 	require.Contains(t, cte, "CAST(10 AS DOUBLE)")
@@ -167,46 +167,16 @@ func TestMaterializedViewDeltaSQLIsBatchedAndReparseable(t *testing.T) {
 	require.Contains(t, cte, "case when e.status >= 500 then 1 else 0 end")
 	require.NotContains(t, cte, "select count(*) from")
 
-	target := sqlquote.QualifiedIdent("obs", "mv")
-	join := materializedViewDeltaJoin(desc, "t", "d")
-	update := fmt.Sprintf("%s UPDATE %s AS t JOIN delta AS d ON %s SET %s", cte, target, join, strings.Join(materializedViewDeltaUpdateSets(desc, "t", "d"), ","))
-	require.Contains(t, update, "coalesce(t.`__avg_sum`,0) + coalesce(d.__mo_a_2_sum,0)")
-	columns, values := materializedViewDeltaInsertProjection(desc, "d")
-	insert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d LEFT JOIN %s AS t ON %s WHERE t.%s IS NULL AND d.__mo_row_delta > 0",
-		cte, target, strings.Join(columns, ","), strings.Join(values, ","), target, join, sqlquote.Ident(catalog.FakePrimaryKeyColName))
-	for _, sql := range []string{update, insert} {
-		stmt, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, parseErr, sql)
+	for _, deleting := range []bool{false, true} {
+		upsert := "WITH " + source + materializedViewDeltaUpsertSQL(desc, sqlquote.QualifiedIdent("obs", "mv"), deleting)
+		stmt, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL, upsert, 1)
+		require.NoError(t, parseErr, upsert)
 		stmt.Free()
+		require.Contains(t, upsert, "VALUES(`__sum_sum`)")
+		require.Contains(t, upsert, "serial_full(d.__mo_g_0,d.__mo_g_1)")
+		require.Contains(t, upsert, "sum(e.duration)")
+		require.NotContains(t, upsert, "__mo_sign")
 	}
-	for i := range desc.Groups {
-		desc.Groups[i].NotNullable = true
-	}
-	desc.GroupKeyColumn = "__group_key"
-	columns, values = materializedViewDeltaInsertProjection(desc, "d")
-	upsert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d ON DUPLICATE KEY UPDATE %s",
-		cte, target, strings.Join(columns, ","), strings.Join(values, ","), strings.Join(materializedViewDeltaUpsertSets(desc), ","))
-	stmt, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL, upsert, 1)
-	require.NoError(t, parseErr, upsert)
-	stmt.Free()
-	require.Contains(t, upsert, "ON DUPLICATE KEY UPDATE")
-	require.Contains(t, upsert, "VALUES(`__sum_sum`)")
-	require.Contains(t, upsert, "serial_full(d.__mo_g_0,d.__mo_g_1)")
-
-	legacy := *desc
-	legacy.GroupKeyColumn = ""
-	legacy.StateColumns = []string{"__row_count", "__sum_count", "__avg_sum", "__avg_count"}
-	legacy.Aggregates = append([]incrementalAggregate(nil), desc.Aggregates...)
-	legacy.Aggregates[1].StateSumColumn = ""
-	b, err := json.Marshal(&legacy)
-	require.NoError(t, err)
-	_, err = decodeIncrementalDescription(base64.StdEncoding.EncodeToString(b))
-	require.ErrorContains(t, err, "unsupported materialized view incremental specification version 0")
-	decoded := &legacy
-	legacySets := strings.Join(materializedViewDeltaUpdateSets(decoded, "t", "d"), ",")
-	require.Contains(t, legacySets, "coalesce(t.`errors`,0) + coalesce(d.__mo_a_1_sum,0)")
-	legacyColumns, _ := materializedViewDeltaInsertProjection(decoded, "d")
-	require.NotContains(t, legacyColumns, "`__sum_sum`")
 }
 
 func TestMaterializedViewDeltaExecOptionsAdvanceStatementBoundary(t *testing.T) {
@@ -225,12 +195,12 @@ func TestMaterializedViewDeltaRequiresInternalSQLExecutor(t *testing.T) {
 
 func TestDecodeIncrementalDescriptionVersionAndDistinctState(t *testing.T) {
 	base := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service", "trace_id"},
+		Version: 2, Strategy: "hybrid-state", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service", "trace_id"},
 		Groups: []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates: []incrementalAggregate{{
 			Kind: "count_distinct", InputExpression: "e.trace_id", OutputColumn: "traces", StateIndex: 1,
 		}},
-		RowCountColumn: "__rows", StateColumns: []string{"__rows"}, StateTable: "__state",
+		GroupKeyColumn: "__key", RowCountColumn: "__rows", StateColumns: []string{"__rows", "__key"}, StateTable: "__state",
 	}
 	encode := func(desc incrementalDescription) string {
 		b, err := json.Marshal(desc)
@@ -243,7 +213,7 @@ func TestDecodeIncrementalDescriptionVersionAndDistinctState(t *testing.T) {
 	missingState := base
 	missingState.StateTable = ""
 	_, err = decodeIncrementalDescription(encode(missingState))
-	require.ErrorContains(t, err, "versioned auxiliary state")
+	require.ErrorContains(t, err, "auxiliary state")
 
 	future := base
 	future.Version = 4
@@ -283,9 +253,9 @@ func TestDecodeUnionAllIncrementalDescription(t *testing.T) {
 
 func TestDecodeIncrementalDescriptionRejectsIncompleteOperators(t *testing.T) {
 	base := incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service", "value"},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service", "value"},
 		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
-		RowCountColumn: "__rows", StateColumns: []string{"__rows"},
+		GroupKeyColumn: "__key", RowCountColumn: "__rows", StateColumns: []string{"__rows", "__key"},
 	}
 	encode := func(desc incrementalDescription) string {
 		b, err := json.Marshal(desc)
@@ -299,6 +269,8 @@ func TestDecodeIncrementalDescriptionRejectsIncompleteOperators(t *testing.T) {
 	}{
 		{name: "invalid json", mutate: nil, wantErr: "invalid materialized view incremental specification"},
 		{name: "incomplete description", mutate: func(d *incrementalDescription) { d.SourceAlias = "" }, wantErr: "incomplete materialized view incremental specification"},
+		{name: "missing source identity", mutate: func(d *incrementalDescription) { d.SourceDatabase = "" }, wantErr: "incomplete materialized view incremental specification"},
+		{name: "missing group key", mutate: func(d *incrementalDescription) { d.GroupKeyColumn = "" }, wantErr: "incomplete materialized view incremental specification"},
 		{name: "incomplete group", mutate: func(d *incrementalDescription) { d.Groups[0].Expression = "" }, wantErr: "invalid materialized view incremental group"},
 		{name: "count column input", mutate: func(d *incrementalDescription) { d.Aggregates = []incrementalAggregate{{Kind: "count_column"}} }, wantErr: "incremental COUNT requires an input"},
 		{name: "sum state", mutate: func(d *incrementalDescription) {
@@ -307,7 +279,7 @@ func TestDecodeIncrementalDescriptionRejectsIncompleteOperators(t *testing.T) {
 		{name: "sum group key state", mutate: func(d *incrementalDescription) {
 			d.GroupKeyColumn = "__key"
 			d.Aggregates = []incrementalAggregate{{Kind: "sum", InputExpression: "e.value", StateCountColumn: "__count"}}
-		}, wantErr: "requires sum state"},
+		}, wantErr: "incremental SUM requires input and state"},
 		{name: "avg state", mutate: func(d *incrementalDescription) {
 			d.Aggregates = []incrementalAggregate{{Kind: "avg", InputExpression: "e.value"}}
 		}, wantErr: "incremental AVG requires input and state"},
@@ -333,32 +305,17 @@ func TestDecodeIncrementalDescriptionRejectsIncompleteOperators(t *testing.T) {
 	}
 }
 
-func TestMaterializedViewDeltaDescriptionPredicates(t *testing.T) {
-	require.False(t, materializedViewDeltaCanUpsert(nil))
-	require.False(t, materializedViewHasDistinctState(nil))
-	require.False(t, materializedViewNeedsAffectedGroups(nil))
-	require.False(t, materializedViewHasAuxiliaryState(nil))
-
-	desc := &incrementalDescription{StateTable: "state", Groups: []incrementalGroup{{OutputColumn: "g"}}}
-	require.False(t, materializedViewDeltaCanUpsert(desc))
-	require.False(t, materializedViewHasDistinctState(desc))
-	require.False(t, materializedViewNeedsAffectedGroups(desc))
-
-	desc.GroupKeyColumn = "__key"
+func TestMaterializedViewRebuildGroups(t *testing.T) {
+	desc := &incrementalDescription{Strategy: "direct-delta"}
+	require.False(t, desc.RebuildGroups(true))
+	desc.Strategy = "hybrid-state"
 	desc.Aggregates = []incrementalAggregate{{Kind: "min"}}
-	require.True(t, materializedViewDeltaCanUpsert(desc))
-	require.True(t, materializedViewNeedsAffectedGroups(desc))
-	require.True(t, materializedViewHasAuxiliaryState(desc))
-
-	desc.Aggregates = []incrementalAggregate{{Kind: "count_distinct"}}
-	require.True(t, materializedViewHasDistinctState(desc))
-	require.True(t, materializedViewHasAuxiliaryState(desc))
-
-	union := &incrementalDescription{
-		Strategy: "union-all", GroupKeyColumn: "__key",
-		Branches: []incrementalBranch{{Description: desc}, {Description: desc}},
-	}
-	require.True(t, materializedViewDeltaCanUpsert(union))
+	require.False(t, desc.RebuildGroups(false))
+	require.True(t, desc.RebuildGroups(true))
+	desc.Strategy = "hybrid-affected-group"
+	desc.Aggregates = nil
+	require.True(t, desc.RebuildGroups(false))
+	require.True(t, desc.RebuildGroups(true))
 }
 
 func TestMaterializedViewDeltaAggregateStateSQLBranches(t *testing.T) {
@@ -367,15 +324,14 @@ func TestMaterializedViewDeltaAggregateStateSQLBranches(t *testing.T) {
 		Groups: []incrementalGroup{{OutputColumn: "service"}},
 		Aggregates: []incrementalAggregate{
 			{Kind: "count_star", OutputColumn: "n"},
-			{Kind: "sum", OutputColumn: "total", StateCountColumn: "__sum_count"},
-			{Kind: "sum", OutputColumn: "total2", StateSumColumn: "__sum", StateCountColumn: "__sum_count2"},
+			{Kind: "sum", OutputColumn: "total2", StateSumColumn: "__sum", StateCountColumn: "__sum_count"},
 			{Kind: "avg", OutputColumn: "average", StateSumColumn: "__avg", StateCountColumn: "__avg_count"},
 			{Kind: "min", OutputColumn: "minimum"},
 			{Kind: "max", OutputColumn: "maximum"},
 			{Kind: "count_distinct", OutputColumn: "distinct_n"},
 		},
 	}
-	upsert := strings.Join(materializedViewDeltaUpsertSets(desc), "\n")
+	upsert := strings.Join(materializedViewDeltaUpsertSets(desc, false), "\n")
 	require.Contains(t, upsert, "`n` = `n` + VALUES(`n`)")
 	require.Contains(t, upsert, "`__sum_count` = `__sum_count` + VALUES(`__sum_count`)")
 	require.Contains(t, upsert, "`__sum` = coalesce(`__sum`,0) + coalesce(VALUES(`__sum`),0)")
@@ -383,17 +339,15 @@ func TestMaterializedViewDeltaAggregateStateSQLBranches(t *testing.T) {
 	require.Contains(t, upsert, "least(`minimum`,VALUES(`minimum`))")
 	require.Contains(t, upsert, "greatest(`maximum`,VALUES(`maximum`))")
 
-	update := strings.Join(materializedViewDeltaUpdateSets(desc, "t", "d"), "\n")
-	require.Contains(t, update, "t.`total` = CASE")
-	require.Contains(t, update, "t.`total2` = CASE")
-	require.Contains(t, update, "t.`average` = CASE")
-	require.Contains(t, update, "least(t.`minimum`,d.__mo_a_4_sum)")
-	require.Contains(t, update, "greatest(t.`maximum`,d.__mo_a_5_sum)")
+	retract := strings.Join(materializedViewDeltaUpsertSets(desc, true), "\n")
+	require.Contains(t, retract, "`n` = `n` - VALUES(`n`)")
+	require.Contains(t, retract, "`__sum` = coalesce(`__sum`,0) - coalesce(VALUES(`__sum`),0)")
+	require.Contains(t, retract, "`__avg_count` = `__avg_count` - VALUES(`__avg_count`)")
 
 	columns, values := materializedViewDeltaInsertProjection(desc, "d")
 	require.Equal(t, len(columns), len(values))
 	require.Contains(t, strings.Join(values, ","), "CAST(0 AS BIGINT)")
-	require.Contains(t, strings.Join(values, ","), "NULL")
+	require.Contains(t, strings.Join(values, ","), "THEN NULL")
 	require.Equal(t, []string{"7", "d.__mo_g_0"}, materializedViewGroupKeySQL(&incrementalDescription{BranchID: 7}, []string{"d.__mo_g_0"}))
 
 	info := &ConsumerInfo{SrcTables: []TableInfo{{DBName: "db", TableName: "events", TableID: 1}}}
@@ -404,8 +358,6 @@ func TestMaterializedViewDeltaAggregateStateSQLBranches(t *testing.T) {
 	require.False(t, ok)
 	branches := materializedViewLeafDescriptions(&incrementalDescription{Strategy: "union-all", Branches: []incrementalBranch{{}, {Description: desc}}})
 	require.Len(t, branches, 1)
-	require.Equal(t, "__mo_sign", materializedViewDeltaSignColumn(&incrementalDescription{}))
-	require.Equal(t, "__mo_sign_2", materializedViewDeltaSignColumn(&incrementalDescription{SourceColumns: []string{"__mo_sign", "__mo_sign_1"}}))
 	_, ok = materializedViewSourceForBranch(nil, desc)
 	require.False(t, ok)
 }
@@ -420,15 +372,15 @@ func TestMaterializedViewDeltaTransportAvoidsUserSignColumns(t *testing.T) {
 		},
 	}
 	typ := types.T_int64.ToType()
-	rows := []materializedViewSignedRow{{
-		values: map[string]any{"__mo_sign": int64(7), "__mo_sign_1": int64(10)}, sign: -1,
+	rows := []materializedViewChangeRow{{
+		Values: map[string]any{"__mo_sign": int64(7), "__mo_sign_1": int64(10)},
 	}}
-	ctes := make([]string, 2)
-	var err error
-	ctes[0], err = materializedViewDeltaCTE(t.Context(), desc, []*types.Type{&typ, &typ}, rows)
+	source, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&typ, &typ}, rows)
 	require.NoError(t, err)
-	ctes[1], err = materializedViewDistinctDeltaCTE(t.Context(), desc, desc.Aggregates[1], []*types.Type{&typ, &typ}, rows)
-	require.NoError(t, err)
+	sql := materializedViewDeltaUpsertSQL(desc, "target", false)
+	delta, _, ok := strings.Cut(sql, " INSERT INTO ")
+	require.True(t, ok)
+	ctes := []string{"WITH " + source + delta, "WITH " + source + materializedViewDistinctDeltaCTE(desc, desc.Aggregates[1])}
 	for i, table := range []string{"delta", "distinct_delta"} {
 		// Bind the complete generated query; parsing alone misses an ambiguous
 		// column even when every token and identifier is individually valid.
@@ -448,8 +400,8 @@ func TestMaterializedViewDeltaSourceCTEValidation(t *testing.T) {
 		RowCountColumn: "__rows",
 	}
 	varcharType := types.T_varchar.ToType()
-	_, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&varcharType}, []materializedViewSignedRow{{
-		values: map[string]any{}, sign: 1,
+	_, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&varcharType}, []materializedViewChangeRow{{
+		Values: map[string]any{},
 	}})
 	require.ErrorContains(t, err, "missing column")
 
@@ -468,8 +420,8 @@ func TestMaterializedViewDeltaSourceCTEHistoricalTime(t *testing.T) {
 	require.NoError(t, err)
 	typ := types.T_time.ToTypeWithScale(6)
 	desc := &incrementalDescription{SourceColumns: []string{"event_time"}}
-	cte, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&typ}, []materializedViewSignedRow{{
-		values: map[string]any{"event_time": value}, sign: -1,
+	cte, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&typ}, []materializedViewChangeRow{{
+		Values: map[string]any{"event_time": value},
 	}})
 	require.NoError(t, err)
 	require.Contains(t, cte, "'12:34:56.123456'")
@@ -478,17 +430,6 @@ func TestMaterializedViewDeltaSourceCTEHistoricalTime(t *testing.T) {
 }
 
 func mvTypePtr(typ types.Type) *types.Type { return &typ }
-
-func TestMaterializedViewDeltaJoinUsesEqualityForNonNullableGroups(t *testing.T) {
-	desc := &incrementalDescription{Groups: []incrementalGroup{
-		{OutputColumn: "service", NotNullable: true},
-		{OutputColumn: "region"},
-	}}
-	join := materializedViewDeltaJoin(desc, "t", "d")
-	require.Contains(t, join, "t.`service` = d.__mo_g_0")
-	require.NotContains(t, join, "t.`service` IS NULL")
-	require.Contains(t, join, "t.`region` <=> d.__mo_g_1")
-}
 
 func TestMaterializedViewDeltaDeleteCleanupUsesNullableGroupIdentity(t *testing.T) {
 	desc := &incrementalDescription{
@@ -504,9 +445,9 @@ func TestMaterializedViewDeltaDeleteCleanupUsesNullableGroupIdentity(t *testing.
 	}
 	info := &ConsumerInfo{DBName: "obs", TableName: "mv"}
 	varcharType := types.T_varchar.ToType()
-	rows := []materializedViewSignedRow{
-		{values: map[string]any{"service": nil}, sign: -1},
-		{values: map[string]any{"service": []byte("api")}, sign: -1},
+	rows := []materializedViewChangeRow{
+		{Values: map[string]any{"service": nil}},
+		{Values: map[string]any{"service": []byte("api")}},
 	}
 
 	service := "materialized-view-nullable-delete-cleanup"
@@ -519,11 +460,10 @@ func TestMaterializedViewDeltaDeleteCleanupUsesNullableGroupIdentity(t *testing.
 	}))
 
 	require.NoError(t, applyMaterializedViewDeltaRows(
-		t.Context(), service, nil, info, desc, []*types.Type{&varcharType}, rows,
+		t.Context(), service, nil, info, desc, []*types.Type{&varcharType}, rows, true,
 	))
-	join := materializedViewDeltaJoin(desc, "t", "d")
-	require.Contains(t, join, "t.`service` <=> d.__mo_g_0")
-	require.NotContains(t, join, "t.`service` = d.__mo_g_0")
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "serial_full(d.__mo_g_0)")
 	recorded := strings.Join(sqls, "\n")
 	require.Contains(t, recorded, "DELETE FROM `obs`.`mv` WHERE `__row_count` <= 0")
 }
@@ -536,78 +476,36 @@ func TestMaterializedViewDeltaCTEReportsOversizedRows(t *testing.T) {
 		RowCountColumn: "__row_count",
 	}
 	varcharType := types.T_varchar.ToType()
-	_, err := materializedViewDeltaCTE(t.Context(), desc, []*types.Type{&varcharType}, []materializedViewSignedRow{{
-		values: map[string]any{"payload": []byte(strings.Repeat("x", materializedViewDeltaMaxSQL))}, sign: 1,
+	_, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&varcharType}, []materializedViewChangeRow{{
+		Values: map[string]any{"payload": []byte(strings.Repeat("x", materializedViewDeltaMaxSQL))},
 	}})
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errMaterializedViewDeltaSQLTooLarge))
 }
 
-func TestMaterializedViewAdvancedDeltaSQLIsReparseable(t *testing.T) {
+func TestMaterializedViewDistinctTransitions(t *testing.T) {
 	desc := &incrementalDescription{
-		Version: 2, Strategy: "hybrid-state", SourceAlias: "e",
-		SourceColumns: []string{"duration", "service", "trace_id"},
-		Groups:        []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
-		Aggregates: []incrementalAggregate{
-			{Kind: "min", InputExpression: "e.duration", OutputColumn: "min_duration"},
-			{Kind: "max", InputExpression: "e.duration", OutputColumn: "max_duration"},
-			{Kind: "count_distinct", InputExpression: "e.trace_id", OutputColumn: "traces", StateIndex: 3},
-		},
-		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
-		StateColumns: []string{"__row_count", "__group_key"}, StateTable: "__state",
+		Strategy: "hybrid-state", SourceAlias: "e", SourceColumns: []string{"k", "v"},
+		Groups:         []incrementalGroup{{Expression: "e.k", OutputColumn: "k"}},
+		GroupKeyColumn: "__key", RowCountColumn: "__count", StateTable: "state",
 	}
-	intType, varcharType := types.T_int64.ToType(), types.T_varchar.ToType()
-	rows := []materializedViewSignedRow{
-		{values: map[string]any{"duration": int64(10), "service": []byte("api"), "trace_id": []byte("t1")}, sign: 1},
-		{values: map[string]any{"duration": int64(5), "service": []byte("api"), "trace_id": []byte("t1")}, sign: -1},
-	}
-	typesByColumn := []*types.Type{&intType, &varcharType, &varcharType}
-	cte, err := materializedViewDeltaCTE(t.Context(), desc, typesByColumn, rows)
+	typ := types.T_uint64.ToType()
+	source, err := materializedViewDeltaSourceCTE(t.Context(), desc, []*types.Type{&typ, &typ}, []materializedViewChangeRow{
+		{Values: map[string]any{"k": uint64(1), "v": uint64(10)}},
+	})
 	require.NoError(t, err)
-	require.Contains(t, cte, "min(CASE WHEN __mo_sign > 0")
-	require.Contains(t, cte, "max(CASE WHEN __mo_sign > 0")
-	columns, values := materializedViewDeltaInsertProjection(desc, "d")
-	upsert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d ON DUPLICATE KEY UPDATE %s",
-		cte, sqlquote.QualifiedIdent("obs", "mv"), strings.Join(columns, ","), strings.Join(values, ","), strings.Join(materializedViewDeltaUpsertSets(desc), ","))
-
-	distinctCTE, err := materializedViewDistinctDeltaCTE(t.Context(), desc, desc.Aggregates[2], typesByColumn, rows)
-	require.NoError(t, err)
-	distinctStatements := materializedViewDistinctDeltaStatements(
-		desc, desc.Aggregates[2], distinctCTE,
-		sqlquote.QualifiedIdent("obs", "__state"), sqlquote.QualifiedIdent("obs", "mv"))
-	require.NotContains(t, strings.Join(distinctStatements, "\n"), "value_sum_delta")
-	statements := append([]string{upsert}, distinctStatements...)
-	for _, kind := range []string{"sum_distinct", "avg_distinct"} {
-		distinctDesc := *desc
-		distinctDesc.Aggregates = []incrementalAggregate{{
-			Kind: kind, InputExpression: "e.duration", OutputColumn: "distinct_value",
-			StateIndex: 1, StateSumColumn: "__distinct_sum", StateCountColumn: "__distinct_count",
-		}}
-		distinctDesc.StateColumns = []string{"__row_count", "__group_key", "__distinct_sum", "__distinct_count"}
-		distinctCTE, err := materializedViewDistinctDeltaCTE(t.Context(), &distinctDesc, distinctDesc.Aggregates[0], typesByColumn, rows)
-		require.NoError(t, err)
-		distinctStatements := materializedViewDistinctDeltaStatements(
-			&distinctDesc, distinctDesc.Aggregates[0], distinctCTE,
-			sqlquote.QualifiedIdent("obs", "__state"), sqlquote.QualifiedIdent("obs", "mv"))
-		require.Contains(t, strings.Join(distinctStatements, "\n"), "value_sum_delta")
-		columns, values := materializedViewDeltaInsertProjection(&distinctDesc, "d")
-		require.Equal(t, len(columns), len(values))
-		upsert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d ON DUPLICATE KEY UPDATE %s",
-			cte, sqlquote.QualifiedIdent("obs", "mv"), strings.Join(columns, ","), strings.Join(values, ","), strings.Join(materializedViewDeltaUpsertSets(&distinctDesc), ","))
-		for _, sql := range append([]string{upsert}, distinctStatements...) {
-			stmt, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, parseErr, sql)
-			stmt.Free()
+	for _, kind := range []string{"count_distinct", "sum_distinct", "avg_distinct"} {
+		agg := incrementalAggregate{Kind: kind, InputExpression: "e.v", OutputColumn: "result", StateIndex: 1, StateSumColumn: "__sum", StateCountColumn: "__n"}
+		for _, deleting := range []bool{false, true} {
+			statements := materializedViewDistinctDeltaStatements(desc, agg, "`state`", "`mv`", deleting)
+			require.Len(t, statements, 2)
+			require.Equal(t, kind != "count_distinct", strings.Contains(statements[0], "value_sum_delta"))
+			for _, sql := range statements {
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "WITH "+source+sql, 1)
+				require.NoError(t, err, sql)
+				stmt.Free()
+			}
 		}
-	}
-	statements = append(statements,
-		"CREATE TABLE IF NOT EXISTS `obs`.`__state` (aggregate_index INT NOT NULL, group_key VARBINARY(65535) NOT NULL, value_key VARBINARY(65535) NOT NULL, ref_count BIGINT NOT NULL, PRIMARY KEY (aggregate_index, group_key, value_key)) COMMENT = 'matrixone materialized view state'",
-		"DELETE t FROM `obs`.`mv` AS t JOIN `obs`.`__state` AS s ON t.`__group_key` = s.group_key WHERE s.aggregate_index = 0",
-	)
-	for _, sql := range statements {
-		stmt, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, parseErr, sql)
-		stmt.Free()
 	}
 }
 
@@ -622,10 +520,10 @@ func TestMaterializedViewDeltaExecutionPaths(t *testing.T) {
 	}))
 
 	desc := &incrementalDescription{
-		Version: 2, Strategy: "hybrid-state", SourceAlias: "e",
+		Version: 2, Strategy: "hybrid-state", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e",
 		SourceColumns: []string{"duration", "service", "trace_id"},
 		Filter:        "e.duration >= 0",
-		Groups:        []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Groups:        []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates: []incrementalAggregate{
 			{Kind: "count_star", OutputColumn: "requests"},
 			{Kind: "min", InputExpression: "e.duration", OutputColumn: "min_duration"},
@@ -637,8 +535,7 @@ func TestMaterializedViewDeltaExecutionPaths(t *testing.T) {
 	}
 	info := &ConsumerInfo{
 		DBName: "db", TableName: "mv",
-		Columns:   []string{"service", "requests", "min_duration", "max_duration", "traces"},
-		SourceSQL: "events",
+		Columns: []string{"service", "requests", "min_duration", "max_duration", "traces"},
 		RefreshSQL: "SELECT e.service AS service, count(*) AS requests, min(e.duration) AS min_duration, " +
 			"max(e.duration) AS max_duration, count(distinct e.trace_id) AS traces, " +
 			"count(*) AS __row_count, serial_full(e.service) AS __group_key FROM events AS e " +
@@ -647,31 +544,18 @@ func TestMaterializedViewDeltaExecutionPaths(t *testing.T) {
 	}
 	intType, varcharType := types.T_int64.ToType(), types.T_varchar.ToType()
 	sourceTypes := []*types.Type{&intType, &varcharType, &varcharType}
-	rows := []materializedViewSignedRow{
-		{values: map[string]any{"duration": int64(10), "service": []byte("api"), "trace_id": []byte("t1")}, sign: -1},
-		{values: map[string]any{"duration": int64(20), "service": []byte("api"), "trace_id": []byte("t2")}, sign: 1},
+	rows := []materializedViewChangeRow{
+		{Values: map[string]any{"duration": int64(10), "service": []byte("api"), "trace_id": []byte("t1")}},
+		{Values: map[string]any{"duration": int64(20), "service": []byte("api"), "trace_id": []byte("t2")}},
 	}
 
-	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, desc, sourceTypes, rows))
-	require.NoError(t, resetMaterializedViewAffectedGroups(t.Context(), service, nil, info, desc))
-	require.NoError(t, recordMaterializedViewAffectedGroups(t.Context(), service, nil, info, desc, sourceTypes, rows))
+	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, desc, sourceTypes, rows[:1], true))
+	require.Contains(t, sqls[0], "SELECT 0,CAST(serial_full(")
+	require.NotContains(t, strings.Join(sqls, "\n"), "INSERT INTO `obs`.`mv`")
+	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, desc, sourceTypes, rows[1:], false))
 	require.NoError(t, recomputeMaterializedViewAffectedGroups(t.Context(), service, nil, info, desc, types.BuildTS(100, 7)))
-	require.NoError(t, applyMaterializedViewDistinctDeltas(t.Context(), service, nil, info, desc, sourceTypes, rows))
 	require.NoError(t, rebuildMaterializedViewDistinctState(t.Context(), service, nil, info, desc, types.BuildTS(100, 7)))
 
-	legacy := *desc
-	legacy.GroupKeyColumn = ""
-	legacy.StateTable = ""
-	legacy.Aggregates = []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}}
-	legacy.StateColumns = []string{"__row_count"}
-	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, &legacy, sourceTypes, rows))
-	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, &legacy, sourceTypes, rows[1:]))
-	require.NoError(t, applyMaterializedViewDeltaRows(t.Context(), service, nil, info, &legacy, sourceTypes, nil))
-	require.NoError(t, resetMaterializedViewAffectedGroups(t.Context(), service, nil, info, &legacy))
-	require.NoError(t, recordMaterializedViewAffectedGroups(t.Context(), service, nil, info, &legacy, sourceTypes, rows))
-	require.NoError(t, recomputeMaterializedViewAffectedGroups(t.Context(), service, nil, info, &legacy, types.BuildTS(100, 7)))
-	require.NoError(t, applyMaterializedViewDistinctDeltas(t.Context(), service, nil, info, &legacy, sourceTypes, rows))
-	require.NoError(t, rebuildMaterializedViewDistinctState(t.Context(), service, nil, info, &legacy, types.BuildTS(100, 7)))
 	joined := strings.Join(sqls, ";\n")
 	require.Contains(t, joined, "ref_count")
 	require.Contains(t, joined, "aggregate_index")
@@ -681,33 +565,28 @@ func TestMaterializedViewDeltaExecutionPaths(t *testing.T) {
 
 func TestMaterializedViewDeltaExecutionFailureBoundaries(t *testing.T) {
 	desc := &incrementalDescription{
-		Version: 2, Strategy: "direct-delta", SourceAlias: "e", SourceColumns: []string{"service"},
-		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service", NotNullable: true}},
+		Version: 2, Strategy: "direct-delta", SourceDatabase: "db", SourceTable: "events", SourceAlias: "e", SourceColumns: []string{"service"},
+		Groups:         []incrementalGroup{{Expression: "e.service", OutputColumn: "service"}},
 		Aggregates:     []incrementalAggregate{{Kind: "count_star", OutputColumn: "requests"}},
 		GroupKeyColumn: "__group_key", RowCountColumn: "__row_count",
 		StateColumns: []string{"__row_count", "__group_key"},
 	}
-	legacy := *desc
-	legacy.GroupKeyColumn = ""
-	legacy.StateColumns = []string{"__row_count"}
 	info := &ConsumerInfo{DBName: "db", TableName: "mv"}
 	varcharType := types.T_varchar.ToType()
-	rows := []materializedViewSignedRow{
-		{values: map[string]any{"service": []byte("api")}, sign: -1},
-		{values: map[string]any{"service": []byte("api")}, sign: 1},
+	rows := []materializedViewChangeRow{
+		{Values: map[string]any{"service": []byte("api")}},
+		{Values: map[string]any{"service": []byte("api")}},
 	}
 	sourceErr := errors.New("delta statement failed")
 
 	for _, tc := range []struct {
-		name   string
-		desc   *incrementalDescription
-		failAt int
+		name     string
+		deleting bool
+		failAt   int
 	}{
-		{name: "legacy update", desc: &legacy, failAt: 1},
-		{name: "legacy insert", desc: &legacy, failAt: 2},
-		{name: "legacy delete cleanup", desc: &legacy, failAt: 3},
-		{name: "upsert negative delta", desc: desc, failAt: 1},
-		{name: "upsert delete cleanup", desc: desc, failAt: 2},
+		{name: "addition", failAt: 1},
+		{name: "retraction", deleting: true, failAt: 1},
+		{name: "delete cleanup", deleting: true, failAt: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := "materialized-view-delta-failure-" + strings.ReplaceAll(tc.name, " ", "-")
@@ -721,7 +600,7 @@ func TestMaterializedViewDeltaExecutionFailureBoundaries(t *testing.T) {
 				}
 				return executor.Result{}, nil
 			}))
-			err := applyMaterializedViewDeltaRows(t.Context(), service, nil, info, tc.desc, []*types.Type{&varcharType}, rows)
+			err := applyMaterializedViewDeltaRows(t.Context(), service, nil, info, desc, []*types.Type{&varcharType}, rows, tc.deleting)
 			require.ErrorIs(t, err, sourceErr)
 			require.Equal(t, tc.failAt, calls)
 		})

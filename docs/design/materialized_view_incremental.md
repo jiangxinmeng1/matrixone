@@ -27,6 +27,17 @@ semantics. Unsupported expressions, set operations or incompatible branch state
 are rejected for FAST. FORCE selects COMPLETE when the definition is outside the
 incremental subset. COMPLETE supports up to 16 direct base sources, including
 joins. Temporary, external and view sources are rejected.
+
+`SHOW CREATE TABLE` and `SHOW CREATE VIEW` return the public materialized view
+definition with source databases resolved at creation. The definition excludes
+internal refresh columns and catalog properties.
+
+Admission checks bound column types, including wildcard and implicit join
+expressions. A query that reads a TIMESTAMP column requires a normalized
+DATETIME source. Floating-point DISTINCT inputs are ineligible for FAST.
+A bare integer in a SELECT DISTINCT list would become a GROUP BY ordinal in
+generated SQL, so FAST rejects that shape and FORCE uses COMPLETE.
+
 FAST requires raw-byte equality for every referenced string source column, not
 only the visible grouping columns. This also covers DISTINCT inputs, filters and
 comparisons inside computed groups. Legacy bytewise and opaque binary identities
@@ -69,8 +80,9 @@ recreation diagnostic. DROP MV remains available to retire the invalid object.
 
 An unrestricted DELETE remains a row deletion when a source has an MV dependent,
 including ON DEMAND views. After acquiring the source catalog lock, compilation
-checks the account's view definitions before using the normal truncate shortcut.
-This lookup is proportional to the account's views and adds no dependency cache.
+filters the account's catalog rows by the MV property and opens only candidate
+relations. The decoded source ID determines whether the truncate shortcut is
+safe. The catalog scan still depends on the number of views.
 
 Public writes and ALTER/rename/TRUNCATE on a result or its auxiliary state are
 rejected. An ordinary comment has no ownership meaning. Public CREATE TABLE
@@ -95,9 +107,19 @@ Initial watermark finalization can follow this transaction; a crash in that gap
 repeats replacement. Tail refresh publishes result, state and watermark CAS in
 one transaction. Every generated delta DML advances the statement boundary so
 later statements observe preceding workspace writes.
-AVG and AVG(DISTINCT) persist sums and counts; the visible quotient is never used
-as additive state. VALUES column nullability includes every row so NULL groups
-survive transport into ordinary and DISTINCT delta aggregates.
+
+Each ISCP sync interval discovers jobs and schedules one pass over dirty tables.
+Insert batches and before-images keep their source types. Exact aggregates add
+or subtract the batch totals, so a deletion never negates an unsigned input.
+AVG maintains a sum and a non-NULL count. DISTINCT contributions change when
+their multiplicity crosses zero. VALUES preserves NULLs across the batch.
+
+Floating-point SUM and AVG depend on grouping order, including on insert.
+These views and views with HAVING mark changed group keys and recompute them
+from the source snapshot at the iteration boundary. They require no separate
+sum or DISTINCT accumulators. MIN/MAX merge inserts and rebuild affected groups
+on deletion. UNION ALL shares one boundary query across branches. This query
+may scan more source rows than the number of changed groups.
 
 A refresh holds shared locks on the same database/relation catalog keys used by
 DDL, in a stable order. Generation CAS fences stale workers. A recoverable delta
@@ -114,8 +136,9 @@ ordinals into that snapshot. For each requested block it checks candidate
 objects at the delete's own timestamp, including objects since retired and
 objects without usable zone maps. Missing history fails the refresh.
 
-DROP retires all active job generations by target ID before deleting owned
-relations. Source rename cannot rewrite the target name. In-memory tombstone GC
+DROP retires all active job generations by target ID and removes owned
+relations, including secondary index tables, and their index metadata in the
+same transaction. Source rename cannot rewrite the target name. In-memory tombstone GC
 compares timestamps in the same units. Malformed job payloads are quarantined
 individually so unrelated log replay can continue.
 

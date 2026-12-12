@@ -69,11 +69,6 @@ func materializedViewDeltaExecOptions(txn client.TxnOperator) executor.Options {
 	return executor.Options{}.WithTxn(txn)
 }
 
-type materializedViewSignedRow struct {
-	values map[string]any
-	sign   int8
-}
-
 func decodeIncrementalDescription(encoded string) (*incrementalDescription, error) {
 	return mvdefinition.DecodeIncremental(encoded)
 }
@@ -103,8 +98,13 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 			if err != nil {
 				return err
 			}
-			if err = resetMaterializedViewAffectedGroups(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, desc); err != nil {
-				return err
+			// Markers are created and consumed in this transaction. All UNION
+			// branches share the same state table and carry their branch ID in
+			// the group key, so the boundary query runs at most once.
+			var rebuild bool
+			apply := func(runtime materializedViewIncrementalRuntime, rows []materializedViewChangeRow, deleting bool) error {
+				rebuild = rebuild || runtime.desc.RebuildGroups(deleting)
+				return applyMaterializedViewDeltaRows(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, runtime.desc, runtime.sourceTypes, rows, deleting)
 			}
 
 			for {
@@ -138,23 +138,10 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 							columns[strings.ToLower(column)] = true
 						}
 					}
-					apply := func(runtime materializedViewIncrementalRuntime, rows []materializedViewSignedRow) error {
-						if err := applyMaterializedViewDeltaRows(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, runtime.desc, runtime.sourceTypes, rows); err != nil {
-							return err
-						}
-						if err := applyMaterializedViewDistinctDeltas(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, runtime.desc, runtime.sourceTypes, rows); err != nil {
-							return err
-						}
-						return recordMaterializedViewAffectedGroups(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, runtime.desc, runtime.sourceTypes, rows)
-					}
 					if err := visitMaterializedViewRows(refreshCtx, data.insertBatch, true, columns, materializedViewDeltaBatchRows, materializedViewDeltaMaxSQL, func(inserts []materializedViewChangeRow) error {
 						insertRows += len(inserts)
-						rows := make([]materializedViewSignedRow, len(inserts))
-						for i, row := range inserts {
-							rows[i] = materializedViewSignedRow{values: row.Values, sign: 1}
-						}
 						for _, runtime := range selected {
-							if err := apply(runtime, rows); err != nil {
+							if err := apply(runtime, inserts, false); err != nil {
 								return err
 							}
 						}
@@ -169,7 +156,7 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 							if err != nil {
 								return err
 							}
-							rows := make([]materializedViewSignedRow, len(oldRows))
+							rows := make([]materializedViewChangeRow, len(oldRows))
 							for i, old := range oldRows {
 								if len(old) != len(runtime.desc.SourceColumns) {
 									return moerr.NewInternalErrorNoCtx("historical row column count changed")
@@ -178,9 +165,9 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 								for j, column := range runtime.desc.SourceColumns {
 									values[strings.ToLower(column)] = old[j]
 								}
-								rows[i] = materializedViewSignedRow{values: values, sign: -1}
+								rows[i].Values = values
 							}
-							if err := apply(runtime, rows); err != nil {
+							if err := apply(runtime, rows, true); err != nil {
 								return err
 							}
 						}
@@ -199,13 +186,9 @@ func (c *MaterializedViewConsumer) consumeIncremental(ctx context.Context, r Dat
 			if !ok {
 				return moerr.NewInternalErrorNoCtx("materialized view retriever does not expose iteration boundary")
 			}
-			for _, runtime := range runtimes {
-				if materializedViewNeedsAffectedGroups(runtime.desc) {
-					if err = recomputeMaterializedViewAffectedGroups(
-						refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, runtime.desc, boundary.GetToTS(),
-					); err != nil {
-						return err
-					}
+			if rebuild {
+				if err = recomputeMaterializedViewAffectedGroups(refreshCtx, sqlctx.GetService(), sqlctx.Txn(), c.info, desc, boundary.GetToTS()); err != nil {
+					return err
 				}
 			}
 			return r.UpdateWatermark(refreshCtx, sqlctx.GetService(), sqlctx.Txn())
@@ -241,15 +224,11 @@ func (c *MaterializedViewConsumer) materializedViewIncrementalRuntimes(
 	runtimes := make([]materializedViewIncrementalRuntime, 0, len(descriptions))
 	byTableID := make(map[uint64][]materializedViewIncrementalRuntime)
 	for _, branch := range descriptions {
-		dbName, tableName := c.jobID.DBName, c.jobID.TableName
-		if branch.SourceTable != "" {
-			dbName, tableName = branch.SourceDatabase, branch.SourceTable
-		}
-		db, err := c.cnEngine.Database(ctx, dbName, txn)
+		db, err := c.cnEngine.Database(ctx, branch.SourceDatabase, txn)
 		if err != nil {
 			return nil, nil, err
 		}
-		rel, err := db.Relation(ctx, tableName, nil)
+		rel, err := db.Relation(ctx, branch.SourceTable, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -366,156 +345,9 @@ func materializedViewSourceColumnTypes(tableDef *planpb.TableDef, columns []stri
 	return result, nil
 }
 
-func applyMaterializedViewDeltaBatch(
-	ctx context.Context,
-	service string,
-	txn client.TxnOperator,
-	info *ConsumerInfo,
-	desc *incrementalDescription,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	needsDeleteCleanup := false
-	for _, row := range rows {
-		if row.sign < 0 {
-			needsDeleteCleanup = true
-			break
-		}
-	}
-	target := sqlquote.QualifiedIdent(info.DBName, info.TableName)
-	if materializedViewDeltaCanUpsert(desc) {
-		if !needsDeleteCleanup {
-			return execMaterializedViewDeltaUpsert(ctx, service, txn, info, desc, sourceTypes, rows)
-		}
-		negative := make([]materializedViewSignedRow, 0, len(rows))
-		positive := make([]materializedViewSignedRow, 0, len(rows))
-		for _, row := range rows {
-			if row.sign < 0 {
-				negative = append(negative, row)
-			} else {
-				positive = append(positive, row)
-			}
-		}
-		// Validate both statements before executing either one so the adaptive
-		// SQL-size split below never retries after a partial negative delta.
-		for _, partition := range [][]materializedViewSignedRow{negative, positive} {
-			if len(partition) == 0 {
-				continue
-			}
-			if _, err := materializedViewDeltaCTE(ctx, desc, sourceTypes, partition); err != nil {
-				return err
-			}
-		}
-		if err := execMaterializedViewDeltaUpsert(ctx, service, txn, info, desc, sourceTypes, negative); err != nil {
-			return err
-		}
-		if err := execMaterializedViewDeltaAndClose(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s <= 0", target, sqlquote.Ident(desc.RowCountColumn)), service, txn); err != nil {
-			return err
-		}
-		return execMaterializedViewDeltaUpsert(ctx, service, txn, info, desc, sourceTypes, positive)
-	}
-	cte, err := materializedViewDeltaCTE(ctx, desc, sourceTypes, rows)
-	if err != nil {
-		return err
-	}
-	columns, values := materializedViewDeltaInsertProjection(desc, "d")
-	join := materializedViewDeltaJoin(desc, "t", "d")
-	sets := materializedViewDeltaUpdateSets(desc, "t", "d")
-	if err := execMaterializedViewDeltaAndClose(ctx, fmt.Sprintf("%s UPDATE %s AS t JOIN delta AS d ON %s SET %s", cte, target, join, strings.Join(sets, ",")), service, txn); err != nil {
-		return err
-	}
-	missingColumn := catalog.FakePrimaryKeyColName
-	if desc.GroupKeyColumn != "" {
-		missingColumn = desc.GroupKeyColumn
-	}
-	insert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d LEFT JOIN %s AS t ON %s WHERE t.%s IS NULL AND d.__mo_row_delta > 0",
-		cte, target, strings.Join(columns, ","), strings.Join(values, ","), target, join, sqlquote.Ident(missingColumn))
-	if err := execMaterializedViewDeltaAndClose(ctx, insert, service, txn); err != nil {
-		return err
-	}
-	if !needsDeleteCleanup {
-		return nil
-	}
-	return execMaterializedViewDeltaAndClose(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s <= 0", target, sqlquote.Ident(desc.RowCountColumn)), service, txn)
-}
-
-func execMaterializedViewDeltaUpsert(
-	ctx context.Context,
-	service string,
-	txn client.TxnOperator,
-	info *ConsumerInfo,
-	desc *incrementalDescription,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	cte, err := materializedViewDeltaCTE(ctx, desc, sourceTypes, rows)
-	if err != nil {
-		return err
-	}
-	columns, values := materializedViewDeltaInsertProjection(desc, "d")
-	upsert := fmt.Sprintf("%s INSERT INTO %s (%s) SELECT %s FROM delta AS d ON DUPLICATE KEY UPDATE %s",
-		cte, sqlquote.QualifiedIdent(info.DBName, info.TableName), strings.Join(columns, ","), strings.Join(values, ","), strings.Join(materializedViewDeltaUpsertSets(desc), ","))
-	return execMaterializedViewDeltaAndClose(ctx, upsert, service, txn)
-}
-
-func materializedViewDeltaCanUpsert(desc *incrementalDescription) bool {
-	if desc == nil || desc.GroupKeyColumn == "" {
-		return false
-	}
-	return len(desc.Groups) > 0 || desc.Strategy == "union-all" && len(desc.Branches) >= 2
-}
-
-func materializedViewDeltaUpsertSets(desc *incrementalDescription) []string {
-	sets := make([]string, 0, len(desc.Aggregates)*3+1)
-	value := func(column string) string {
-		quoted := sqlquote.Ident(column)
-		return "VALUES(" + quoted + ")"
-	}
-	for _, agg := range desc.Aggregates {
-		out := sqlquote.Ident(agg.OutputColumn)
-		switch agg.Kind {
-		case "count_star", "count_column":
-			sets = append(sets, fmt.Sprintf("%s = %s + %s", out, out, value(agg.OutputColumn)))
-		case "sum":
-			stateSum := sqlquote.Ident(agg.StateSumColumn)
-			stateCount := sqlquote.Ident(agg.StateCountColumn)
-			sets = append(sets,
-				fmt.Sprintf("%s = CASE WHEN %s + %s = 0 THEN NULL ELSE coalesce(%s,0) + coalesce(%s,0) END", out, stateCount, value(agg.StateCountColumn), stateSum, value(agg.StateSumColumn)),
-				fmt.Sprintf("%s = coalesce(%s,0) + coalesce(%s,0)", stateSum, stateSum, value(agg.StateSumColumn)),
-				fmt.Sprintf("%s = %s + %s", stateCount, stateCount, value(agg.StateCountColumn)))
-		case "avg":
-			stateSum := sqlquote.Ident(agg.StateSumColumn)
-			stateCount := sqlquote.Ident(agg.StateCountColumn)
-			sets = append(sets,
-				fmt.Sprintf("%s = CASE WHEN %s + %s = 0 THEN NULL ELSE (coalesce(%s,0) + coalesce(%s,0)) / (%s + %s) END", out, stateCount, value(agg.StateCountColumn), stateSum, value(agg.StateSumColumn), stateCount, value(agg.StateCountColumn)),
-				fmt.Sprintf("%s = coalesce(%s,0) + coalesce(%s,0)", stateSum, stateSum, value(agg.StateSumColumn)),
-				fmt.Sprintf("%s = %s + %s", stateCount, stateCount, value(agg.StateCountColumn)))
-		case "min":
-			sets = append(sets, fmt.Sprintf("%s = CASE WHEN %s IS NULL THEN %s WHEN %s IS NULL THEN %s ELSE least(%s,%s) END",
-				out, out, value(agg.OutputColumn), value(agg.OutputColumn), out, out, value(agg.OutputColumn)))
-		case "max":
-			sets = append(sets, fmt.Sprintf("%s = CASE WHEN %s IS NULL THEN %s WHEN %s IS NULL THEN %s ELSE greatest(%s,%s) END",
-				out, out, value(agg.OutputColumn), value(agg.OutputColumn), out, out, value(agg.OutputColumn)))
-		case "count_distinct":
-			// Exact distinct transitions are applied against the auxiliary state
-			// after the ordinary row-count delta has materialized missing groups.
-		case "sum_distinct", "avg_distinct":
-			// Exact distinct transitions are applied against the auxiliary state.
-		}
-	}
-	rowCount := sqlquote.Ident(desc.RowCountColumn)
-	sets = append(sets, fmt.Sprintf("%s = %s + %s", rowCount, rowCount, value(desc.RowCountColumn)))
-	return sets
-}
-
-// applyMaterializedViewDeltaRows preserves the configured row batch for the
-// common case while splitting unusually wide rows before any DML is executed.
+// The change stream delivers inserts and before-images separately. Aggregate
+// each batch in its native SQL type and apply the direction to the accumulated
+// state. Negating a source value can overflow even when the final sum fits.
 func applyMaterializedViewDeltaRows(
 	ctx context.Context,
 	service string,
@@ -523,17 +355,111 @@ func applyMaterializedViewDeltaRows(
 	info *ConsumerInfo,
 	desc *incrementalDescription,
 	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
+	rows []materializedViewChangeRow,
+	deleting bool,
 ) error {
-	err := applyMaterializedViewDeltaBatch(ctx, service, txn, info, desc, sourceTypes, rows)
-	if !errors.Is(err, errMaterializedViewDeltaSQLTooLarge) || len(rows) <= 1 {
+	if len(rows) == 0 {
+		return nil
+	}
+	source, err := materializedViewDeltaSourceCTE(ctx, desc, sourceTypes, rows)
+	if err != nil && !errors.Is(err, errMaterializedViewDeltaSQLTooLarge) {
 		return err
 	}
-	middle := len(rows) / 2
-	if err = applyMaterializedViewDeltaRows(ctx, service, txn, info, desc, sourceTypes, rows[:middle]); err != nil {
-		return err
+	target := sqlquote.QualifiedIdent(info.DBName, info.TableName)
+	state := sqlquote.QualifiedIdent(info.DBName, desc.StateTable)
+	// Build only the small, source-independent SQL fragments up front.
+	// Split before the first write, including DISTINCT and marker statements.
+	var statements []string
+	rebuild := desc.RebuildGroups(deleting)
+	if rebuild {
+		statements = append(statements, materializedViewAffectedGroupsSQL(desc, state))
+	} else {
+		statements = append(statements, materializedViewDeltaUpsertSQL(desc, target, deleting))
 	}
-	return applyMaterializedViewDeltaRows(ctx, service, txn, info, desc, sourceTypes, rows[middle:])
+	for _, agg := range desc.Aggregates {
+		if agg.StateIndex > 0 {
+			statements = append(statements, materializedViewDistinctDeltaStatements(desc, agg, state, target, deleting)...)
+		}
+	}
+	for _, sql := range statements {
+		if err == nil && len("WITH ")+len(source)+len(sql) <= materializedViewDeltaMaxSQL {
+			continue
+		}
+		if len(rows) == 1 {
+			return errMaterializedViewDeltaSQLTooLarge
+		}
+		middle := len(rows) / 2
+		if err := applyMaterializedViewDeltaRows(ctx, service, txn, info, desc, sourceTypes, rows[:middle], deleting); err != nil {
+			return err
+		}
+		return applyMaterializedViewDeltaRows(ctx, service, txn, info, desc, sourceTypes, rows[middle:], deleting)
+	}
+	for _, sql := range statements {
+		if err := execMaterializedViewDeltaAndClose(ctx, "WITH "+source+sql, service, txn); err != nil {
+			return err
+		}
+	}
+	if !deleting {
+		return nil
+	}
+	if materializedViewHasDistinctState(desc) {
+		if err := execMaterializedViewDeltaAndClose(ctx, "DELETE FROM "+state+" WHERE ref_count <= 0", service, txn); err != nil {
+			return err
+		}
+	}
+	if rebuild {
+		return nil
+	}
+	return execMaterializedViewDeltaAndClose(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s <= 0", target, sqlquote.Ident(desc.RowCountColumn)), service, txn)
+}
+
+func materializedViewDeltaOperator(deleting bool) string {
+	if deleting {
+		return " - "
+	}
+	return " + "
+}
+
+// SUM and AVG (including DISTINCT) share the same accumulator semantics.
+// Compute the visible value from the next sum and non-NULL count, never from
+// a previously rounded average.
+func materializedViewSumSets(agg incrementalAggregate, prefix, sumDelta, countDelta, op string) []string {
+	sum := prefix + sqlquote.Ident(agg.StateSumColumn)
+	count := prefix + sqlquote.Ident(agg.StateCountColumn)
+	nextSum := "coalesce(" + sum + ",0)" + op + "coalesce(" + sumDelta + ",0)"
+	nextCount := count + op + countDelta
+	value := nextSum
+	if agg.Kind == "avg" || agg.Kind == "avg_distinct" {
+		value = "(" + nextSum + ") / (" + nextCount + ")"
+	}
+	return []string{
+		prefix + sqlquote.Ident(agg.OutputColumn) + " = CASE WHEN " + nextCount + " = 0 THEN NULL ELSE " + value + " END",
+		sum + " = " + nextSum,
+		count + " = " + nextCount,
+	}
+}
+
+func materializedViewDeltaUpsertSets(desc *incrementalDescription, deleting bool) []string {
+	op := materializedViewDeltaOperator(deleting)
+	sets := make([]string, 0, len(desc.Aggregates)*3+1)
+	value := func(column string) string { return "VALUES(" + sqlquote.Ident(column) + ")" }
+	for _, agg := range desc.Aggregates {
+		out := sqlquote.Ident(agg.OutputColumn)
+		switch agg.Kind {
+		case "count_star", "count_column":
+			sets = append(sets, out+" = "+out+op+value(agg.OutputColumn))
+		case "sum", "avg":
+			sets = append(sets, materializedViewSumSets(agg, "", value(agg.StateSumColumn), value(agg.StateCountColumn), op)...)
+		case "min", "max":
+			fn := "least"
+			if agg.Kind == "max" {
+				fn = "greatest"
+			}
+			sets = append(sets, fmt.Sprintf("%[1]s = CASE WHEN %[1]s IS NULL THEN %[2]s WHEN %[2]s IS NULL THEN %[1]s ELSE %[3]s(%[1]s,%[2]s) END", out, value(agg.OutputColumn), fn))
+		}
+	}
+	rowCount := sqlquote.Ident(desc.RowCountColumn)
+	return append(sets, rowCount+" = "+rowCount+op+value(desc.RowCountColumn))
 }
 
 func materializedViewHasDistinctState(desc *incrementalDescription) bool {
@@ -542,33 +468,12 @@ func materializedViewHasDistinctState(desc *incrementalDescription) bool {
 	}
 	for _, leaf := range materializedViewLeafDescriptions(desc) {
 		for _, agg := range leaf.Aggregates {
-			if agg.Kind == "count_distinct" || agg.Kind == "sum_distinct" || agg.Kind == "avg_distinct" {
+			if agg.StateIndex > 0 {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func materializedViewNeedsAffectedGroups(desc *incrementalDescription) bool {
-	if desc == nil || desc.StateTable == "" {
-		return false
-	}
-	for _, leaf := range materializedViewLeafDescriptions(desc) {
-		for _, agg := range leaf.Aggregates {
-			if agg.Kind == "min" || agg.Kind == "max" || agg.Kind == "count_distinct" {
-				return true
-			}
-		}
-		if leaf.Having != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func materializedViewHasAuxiliaryState(desc *incrementalDescription) bool {
-	return materializedViewHasDistinctState(desc) || materializedViewNeedsAffectedGroups(desc)
 }
 
 func materializedViewLeafDescriptions(desc *incrementalDescription) []*incrementalDescription {
@@ -599,66 +504,23 @@ func materializedViewSourceForBranch(info *ConsumerInfo, desc *incrementalDescri
 	return nil, false
 }
 
-func resetMaterializedViewAffectedGroups(
-	ctx context.Context,
-	service string,
-	txn client.TxnOperator,
-	info *ConsumerInfo,
-	desc *incrementalDescription,
-) error {
-	if !materializedViewNeedsAffectedGroups(desc) {
-		return nil
-	}
-	return execMaterializedViewDeltaAndClose(ctx,
-		fmt.Sprintf("DELETE FROM %s WHERE aggregate_index = 0", sqlquote.QualifiedIdent(info.DBName, desc.StateTable)),
-		service, txn)
-}
-
-func recordMaterializedViewAffectedGroups(
-	ctx context.Context,
-	service string,
-	txn client.TxnOperator,
-	info *ConsumerInfo,
-	desc *incrementalDescription,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) error {
-	if !materializedViewNeedsAffectedGroups(desc) || len(rows) == 0 {
-		return nil
-	}
-	hasDelete := false
-	for _, row := range rows {
-		if row.sign < 0 {
-			hasDelete = true
-			break
-		}
-	}
-	if !hasDelete && desc.Having == "" {
-		return nil
-	}
-	sourceCTE, err := materializedViewDeltaSourceCTE(ctx, desc, sourceTypes, rows)
-	if err != nil {
-		return err
-	}
+func materializedViewGroupExpressions(desc *incrementalDescription) []string {
 	groups := make([]string, len(desc.Groups))
 	for i := range desc.Groups {
 		groups[i] = desc.Groups[i].Expression
 	}
-	where := materializedViewDeltaSignColumn(desc) + " < 0"
-	if desc.Having != "" {
-		// HAVING can change visibility in either direction, so every affected
-		// group must be rebuilt at the iteration boundary.
-		where = "1 = 1"
-	}
+	return groups
+}
+
+func materializedViewAffectedGroupsSQL(desc *incrementalDescription, state string) string {
+	groups := materializedViewGroupExpressions(desc)
+	where := ""
 	if desc.Filter != "" {
-		where += " AND (" + desc.Filter + ")"
+		where = " WHERE (" + desc.Filter + ")"
 	}
-	state := sqlquote.QualifiedIdent(info.DBName, desc.StateTable)
-	groupKey := materializedViewGroupKeySQL(desc, groups)
-	sql := fmt.Sprintf(
-		"WITH %s INSERT INTO %s (aggregate_index,group_key,value_key,ref_count) SELECT 0,CAST(serial_full(%s) AS VARBINARY(65535)),CAST('' AS VARBINARY(65535)),1 FROM src AS %s WHERE %s GROUP BY %s ON DUPLICATE KEY UPDATE ref_count = ref_count",
-		sourceCTE, state, strings.Join(groupKey, ","), sqlquote.Ident(desc.SourceAlias), where, strings.Join(groups, ","))
-	return execMaterializedViewDeltaAndClose(ctx, sql, service, txn)
+	return fmt.Sprintf(
+		" INSERT INTO %s (aggregate_index,group_key,value_key,ref_count) SELECT 0,CAST(serial_full(%s) AS VARBINARY(65535)),CAST('' AS VARBINARY(65535)),1 FROM src AS %s%s GROUP BY %s ON DUPLICATE KEY UPDATE ref_count = ref_count",
+		state, strings.Join(materializedViewGroupKeySQL(desc, groups), ","), sqlquote.Ident(desc.SourceAlias), where, strings.Join(groups, ","))
 }
 
 func recomputeMaterializedViewAffectedGroups(
@@ -669,9 +531,6 @@ func recomputeMaterializedViewAffectedGroups(
 	desc *incrementalDescription,
 	boundary types.TS,
 ) error {
-	if !materializedViewNeedsAffectedGroups(desc) {
-		return nil
-	}
 	state := sqlquote.QualifiedIdent(info.DBName, desc.StateTable)
 	target := sqlquote.QualifiedIdent(info.DBName, info.TableName)
 	if err := execMaterializedViewDeltaAndClose(ctx,
@@ -696,108 +555,52 @@ func recomputeMaterializedViewAffectedGroups(
 	if err = execMaterializedViewDeltaAndClose(ctx, insert, service, txn); err != nil {
 		return err
 	}
-	return resetMaterializedViewAffectedGroups(ctx, service, txn, info, desc)
+	return execMaterializedViewDeltaAndClose(ctx, "DELETE FROM "+state+" WHERE aggregate_index = 0", service, txn)
 }
 
-func materializedViewDistinctDeltaCTE(
-	ctx context.Context,
-	desc *incrementalDescription,
-	agg incrementalAggregate,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) (string, error) {
-	sourceCTE, err := materializedViewDeltaSourceCTE(ctx, desc, sourceTypes, rows)
-	if err != nil {
-		return "", err
-	}
-	groups := make([]string, len(desc.Groups))
-	for i := range desc.Groups {
-		groups[i] = desc.Groups[i].Expression
-	}
+func materializedViewDistinctDeltaCTE(desc *incrementalDescription, agg incrementalAggregate) string {
+	groups := materializedViewGroupExpressions(desc)
 	where := fmt.Sprintf("(%s) IS NOT NULL", agg.InputExpression)
 	if desc.Filter != "" {
 		where = "(" + desc.Filter + ") AND " + where
 	}
-	groupKey := materializedViewGroupKeySQL(desc, groups)
-	cte := fmt.Sprintf(
-		"WITH %s, distinct_delta AS (SELECT %d AS aggregate_index, CAST(serial_full(%s) AS VARBINARY(65535)) AS group_key, CAST(serial_full(%s) AS VARBINARY(65535)) AS value_key, min(%s) AS value_value, sum(%s) AS ref_delta FROM src AS %s WHERE %s GROUP BY %s,%s)",
-		sourceCTE,
-		agg.StateIndex,
-		strings.Join(groupKey, ","),
-		agg.InputExpression,
-		agg.InputExpression,
-		materializedViewDeltaSignColumn(desc),
-		sqlquote.Ident(desc.SourceAlias),
-		where,
-		strings.Join(groups, ","),
-		agg.InputExpression,
-	)
-	if len(cte) > materializedViewDeltaMaxSQL {
-		return "", errMaterializedViewDeltaSQLTooLarge
-	}
-	return cte, nil
-}
-
-func applyMaterializedViewDistinctDeltas(
-	ctx context.Context,
-	service string,
-	txn client.TxnOperator,
-	info *ConsumerInfo,
-	desc *incrementalDescription,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) error {
-	if !materializedViewHasDistinctState(desc) || len(rows) == 0 {
-		return nil
-	}
-	state := sqlquote.QualifiedIdent(info.DBName, desc.StateTable)
-	target := sqlquote.QualifiedIdent(info.DBName, info.TableName)
-	for _, agg := range desc.Aggregates {
-		if agg.Kind != "count_distinct" && agg.Kind != "sum_distinct" && agg.Kind != "avg_distinct" {
-			continue
-		}
-		cte, err := materializedViewDistinctDeltaCTE(ctx, desc, agg, sourceTypes, rows)
-		if err != nil {
-			return err
-		}
-		for _, sql := range materializedViewDistinctDeltaStatements(desc, agg, cte, state, target) {
-			if err = execMaterializedViewDeltaAndClose(ctx, sql, service, txn); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return fmt.Sprintf(
+		", distinct_delta AS (SELECT %d AS aggregate_index, CAST(serial_full(%s) AS VARBINARY(65535)) AS group_key, CAST(serial_full(%s) AS VARBINARY(65535)) AS value_key, min(%s) AS value_value, count(*) AS ref_delta FROM src AS %s WHERE %s GROUP BY %s,%s)",
+		agg.StateIndex, strings.Join(materializedViewGroupKeySQL(desc, groups), ","), agg.InputExpression, agg.InputExpression,
+		sqlquote.Ident(desc.SourceAlias), where, strings.Join(groups, ","), agg.InputExpression)
 }
 
 func materializedViewDistinctDeltaStatements(
-	desc *incrementalDescription,
-	agg incrementalAggregate,
-	cte, state, target string,
+	desc *incrementalDescription, agg incrementalAggregate, state, target string, deleting bool,
 ) []string {
-	visibleDelta := "SELECT d.group_key, sum(CASE WHEN coalesce(s.ref_count,0) = 0 AND d.ref_delta > 0 THEN 1 WHEN coalesce(s.ref_count,0) > 0 AND coalesce(s.ref_count,0) + d.ref_delta <= 0 THEN -1 ELSE 0 END) AS value_delta"
-	if agg.Kind == "sum_distinct" || agg.Kind == "avg_distinct" {
-		visibleDelta += ", sum(CASE WHEN coalesce(s.ref_count,0) = 0 AND d.ref_delta > 0 THEN d.value_value WHEN coalesce(s.ref_count,0) > 0 AND coalesce(s.ref_count,0) + d.ref_delta <= 0 THEN -d.value_value ELSE 0 END) AS value_sum_delta"
+	cte := materializedViewDistinctDeltaCTE(desc, agg)
+	join := "s.aggregate_index = d.aggregate_index AND s.group_key = d.group_key AND s.value_key = d.value_key"
+	var statements []string
+	// Only transitions between zero and nonzero multiplicity affect the
+	// visible aggregate. Evaluate them before updating the reference counts.
+	if !desc.RebuildGroups(deleting) {
+		transition := "s.aggregate_index IS NULL"
+		if deleting {
+			transition = "s.ref_count = d.ref_delta"
+		}
+		op := materializedViewDeltaOperator(deleting)
+		out := "t." + sqlquote.Ident(agg.OutputColumn)
+		sets := out + " = " + out + op + "d.value_delta"
+		projection := "count(*) AS value_delta"
+		if agg.Kind != "count_distinct" {
+			projection += ", sum(d.value_value) AS value_sum_delta"
+			sets = strings.Join(materializedViewSumSets(agg, "t.", "d.value_sum_delta", "d.value_delta", op), ",")
+		}
+		statements = append(statements, fmt.Sprintf(
+			"%s, visible_delta AS (SELECT d.group_key, %s FROM distinct_delta AS d LEFT JOIN %s AS s ON %s WHERE %s GROUP BY d.group_key) UPDATE %s AS t JOIN visible_delta AS d ON t.%s = d.group_key SET %s",
+			cte, projection, state, join, transition, target, sqlquote.Ident(desc.GroupKeyColumn), sets))
 	}
-	visibleDelta += fmt.Sprintf(" FROM distinct_delta AS d LEFT JOIN %s AS s ON s.aggregate_index = d.aggregate_index AND s.group_key = d.group_key AND s.value_key = d.value_key GROUP BY d.group_key", state)
-	var update string
-	switch agg.Kind {
-	case "count_distinct":
-		update = fmt.Sprintf("%s UPDATE %s AS t JOIN visible_delta AS d ON t.%s = d.group_key SET t.%s = t.%s + d.value_delta", "%s, visible_delta AS ("+visibleDelta+")", target, sqlquote.Ident(desc.GroupKeyColumn), sqlquote.Ident(agg.OutputColumn), sqlquote.Ident(agg.OutputColumn))
-	case "sum_distinct":
-		update = fmt.Sprintf("%s UPDATE %s AS t JOIN visible_delta AS d ON t.%s = d.group_key SET t.%s = CASE WHEN t.%s + d.value_delta = 0 THEN NULL ELSE coalesce(t.%s,0) + d.value_sum_delta END, t.%s = coalesce(t.%s,0) + d.value_sum_delta, t.%s = t.%s + d.value_delta", "%s, visible_delta AS ("+visibleDelta+")", target, sqlquote.Ident(desc.GroupKeyColumn), sqlquote.Ident(agg.OutputColumn), sqlquote.Ident(agg.StateCountColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateCountColumn), sqlquote.Ident(agg.StateCountColumn))
-	case "avg_distinct":
-		update = fmt.Sprintf("%s UPDATE %s AS t JOIN visible_delta AS d ON t.%s = d.group_key SET t.%s = CASE WHEN t.%s + d.value_delta = 0 THEN NULL ELSE (coalesce(t.%s,0) + d.value_sum_delta) / (t.%s + d.value_delta) END, t.%s = coalesce(t.%s,0) + d.value_sum_delta, t.%s = t.%s + d.value_delta", "%s, visible_delta AS ("+visibleDelta+")", target, sqlquote.Ident(desc.GroupKeyColumn), sqlquote.Ident(agg.OutputColumn), sqlquote.Ident(agg.StateCountColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateCountColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateCountColumn), sqlquote.Ident(agg.StateCountColumn))
+	if deleting {
+		return append(statements, fmt.Sprintf("%s UPDATE %s AS s JOIN distinct_delta AS d ON %s SET s.ref_count = s.ref_count - d.ref_delta", cte, state, join))
 	}
-	return []string{
-		fmt.Sprintf(update, cte),
-		fmt.Sprintf(
-			"%s UPDATE %s AS s JOIN distinct_delta AS d ON s.aggregate_index = d.aggregate_index AND s.group_key = d.group_key AND s.value_key = d.value_key SET s.ref_count = s.ref_count + d.ref_delta",
-			cte, state),
-		fmt.Sprintf(
-			"%s INSERT INTO %s (aggregate_index,group_key,value_key,ref_count) SELECT d.aggregate_index,d.group_key,d.value_key,d.ref_delta FROM distinct_delta AS d LEFT JOIN %s AS s ON s.aggregate_index = d.aggregate_index AND s.group_key = d.group_key AND s.value_key = d.value_key WHERE s.aggregate_index IS NULL AND d.ref_delta > 0",
-			cte, state, state),
-		fmt.Sprintf("DELETE FROM %s WHERE aggregate_index = %d AND ref_count <= 0", state, agg.StateIndex),
-	}
+	return append(statements, fmt.Sprintf(
+		"%s INSERT INTO %s (aggregate_index,group_key,value_key,ref_count) SELECT aggregate_index,group_key,value_key,ref_delta FROM distinct_delta ON DUPLICATE KEY UPDATE ref_count = ref_count + VALUES(ref_count)",
+		cte, state))
 }
 
 func rebuildMaterializedViewDistinctState(
@@ -816,22 +619,20 @@ func rebuildMaterializedViewDistinctState(
 		return err
 	}
 	for _, leaf := range materializedViewLeafDescriptions(desc) {
-		groups := make([]string, len(leaf.Groups))
-		for i := range leaf.Groups {
-			groups[i] = leaf.Groups[i].Expression
+		sources, found := materializedViewSourceForBranch(info, leaf)
+		if !found {
+			return mvdefinition.Invalid("materialized view source %s.%s is missing", leaf.SourceDatabase, leaf.SourceTable)
 		}
+		groups := materializedViewGroupExpressions(leaf)
+		groupKey := materializedViewGroupKeySQL(leaf, groups)
+		sourceSQL := sqlquote.QualifiedIdent(leaf.SourceDatabase, leaf.SourceTable)
 		for _, agg := range leaf.Aggregates {
-			if agg.Kind != "count_distinct" && agg.Kind != "sum_distinct" && agg.Kind != "avg_distinct" {
+			if agg.StateIndex == 0 {
 				continue
 			}
 			where := fmt.Sprintf("(%s) IS NOT NULL", agg.InputExpression)
 			if leaf.Filter != "" {
 				where = "(" + leaf.Filter + ") AND " + where
-			}
-			groupKey := materializedViewGroupKeySQL(leaf, groups)
-			sourceSQL := info.SourceSQL
-			if leaf.SourceTable != "" {
-				sourceSQL = sqlquote.QualifiedIdent(leaf.SourceDatabase, leaf.SourceTable)
 			}
 			query := fmt.Sprintf(
 				"SELECT %d, CAST(serial_full(%s) AS VARBINARY(65535)), CAST(serial_full(%s) AS VARBINARY(65535)), count(*) FROM %s AS %s WHERE %s GROUP BY %s,%s",
@@ -844,14 +645,6 @@ func rebuildMaterializedViewDistinctState(
 				strings.Join(groups, ","),
 				agg.InputExpression,
 			)
-			sources := info.SourceTableInfos()
-			if leaf.SourceTable != "" {
-				var found bool
-				sources, found = materializedViewSourceForBranch(info, leaf)
-				if !found {
-					return moerr.NewInternalErrorNoCtxf("materialized view UNION ALL source %s.%s is missing", leaf.SourceDatabase, leaf.SourceTable)
-				}
-			}
 			atBoundary, err := materializedViewRefreshAtSources(query, sources, boundary)
 			if err != nil {
 				return err
@@ -878,83 +671,42 @@ func execMaterializedViewDeltaAndClose(
 	return err
 }
 
-func materializedViewDeltaCTE(
-	ctx context.Context,
-	desc *incrementalDescription,
-	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
-) (string, error) {
-	sourceCTE, err := materializedViewDeltaSourceCTE(ctx, desc, sourceTypes, rows)
-	if err != nil {
-		return "", err
-	}
-
+func materializedViewDeltaUpsertSQL(desc *incrementalDescription, target string, deleting bool) string {
 	projection := make([]string, 0, len(desc.Groups)+len(desc.Aggregates)*2+1)
-	groupBy := make([]string, 0, len(desc.Groups))
-	for i, group := range desc.Groups {
-		projection = append(projection, fmt.Sprintf("%s AS %s", group.Expression, materializedViewDeltaGroupAlias(i)))
-		groupBy = append(groupBy, group.Expression)
+	groups := materializedViewGroupExpressions(desc)
+	for i, group := range groups {
+		projection = append(projection, group+" AS "+materializedViewDeltaGroupAlias(i))
 	}
-	signColumn := materializedViewDeltaSignColumn(desc)
-	projection = append(projection, "sum("+signColumn+") AS __mo_row_delta")
+	projection = append(projection, "count(*) AS __mo_row_delta")
 	for i, agg := range desc.Aggregates {
 		countAlias := materializedViewDeltaCountAlias(i)
 		sumAlias := materializedViewDeltaSumAlias(i)
 		switch agg.Kind {
 		case "count_star":
-			projection = append(projection, fmt.Sprintf("sum(%s) AS %s", signColumn, countAlias))
+			projection = append(projection, "count(*) AS "+countAlias)
 		case "count_column":
-			projection = append(projection, fmt.Sprintf("sum(CASE WHEN (%s) IS NULL THEN 0 ELSE %s END) AS %s", agg.InputExpression, signColumn, countAlias))
-		case "sum":
-			projection = append(projection,
-				fmt.Sprintf("sum(CASE WHEN (%s) IS NULL THEN 0 ELSE %s * (%s) END) AS %s", agg.InputExpression, signColumn, agg.InputExpression, sumAlias),
-				fmt.Sprintf("sum(CASE WHEN (%s) IS NULL THEN 0 ELSE %s END) AS %s", agg.InputExpression, signColumn, countAlias))
-		case "avg":
-			projection = append(projection,
-				fmt.Sprintf("sum(CASE WHEN (%s) IS NULL THEN 0 ELSE %s * (%s) END) AS %s", agg.InputExpression, signColumn, agg.InputExpression, sumAlias),
-				fmt.Sprintf("sum(CASE WHEN (%s) IS NULL THEN 0 ELSE %s END) AS %s", agg.InputExpression, signColumn, countAlias))
-		case "min":
-			projection = append(projection, fmt.Sprintf("min(CASE WHEN %s > 0 THEN (%s) ELSE NULL END) AS %s", signColumn, agg.InputExpression, sumAlias))
-		case "max":
-			projection = append(projection, fmt.Sprintf("max(CASE WHEN %s > 0 THEN (%s) ELSE NULL END) AS %s", signColumn, agg.InputExpression, sumAlias))
-		case "count_distinct":
-			// Its value delta depends on the persisted old refcount, so it is
-			// computed by applyMaterializedViewDistinctDeltas.
+			projection = append(projection, "count("+agg.InputExpression+") AS "+countAlias)
+		case "sum", "avg":
+			projection = append(projection, "sum("+agg.InputExpression+") AS "+sumAlias, "count("+agg.InputExpression+") AS "+countAlias)
+		case "min", "max":
+			projection = append(projection, agg.Kind+"("+agg.InputExpression+") AS "+sumAlias)
 		}
 	}
 	where := ""
 	if desc.Filter != "" {
 		where = " WHERE (" + desc.Filter + ")"
 	}
-	cte := fmt.Sprintf("WITH %s, delta AS (SELECT %s FROM src AS %s%s GROUP BY %s)",
-		sourceCTE, strings.Join(projection, ","), sqlquote.Ident(desc.SourceAlias), where, strings.Join(groupBy, ","))
-	if len(cte) > materializedViewDeltaMaxSQL {
-		return "", errMaterializedViewDeltaSQLTooLarge
-	}
-	return cte, nil
-}
-
-// The transport sign shares a relation with legal user columns. Choose its
-// identifier against that relation's names rather than reserving a user spelling.
-func materializedViewDeltaSignColumn(desc *incrementalDescription) string {
-	used := make(map[string]struct{}, len(desc.SourceColumns))
-	for _, column := range desc.SourceColumns {
-		used[strings.ToLower(column)] = struct{}{}
-	}
-	name := "__mo_sign"
-	for i := 1; ; i++ {
-		if _, exists := used[name]; !exists {
-			return name
-		}
-		name = fmt.Sprintf("__mo_sign_%d", i)
-	}
+	columns, values := materializedViewDeltaInsertProjection(desc, "d")
+	return fmt.Sprintf(", delta AS (SELECT %s FROM src AS %s%s GROUP BY %s) INSERT INTO %s (%s) SELECT %s FROM delta AS d ON DUPLICATE KEY UPDATE %s",
+		strings.Join(projection, ","), sqlquote.Ident(desc.SourceAlias), where, strings.Join(groups, ","),
+		target, strings.Join(columns, ","), strings.Join(values, ","), strings.Join(materializedViewDeltaUpsertSets(desc, deleting), ","))
 }
 
 func materializedViewDeltaSourceCTE(
 	ctx context.Context,
 	desc *incrementalDescription,
 	sourceTypes []*types.Type,
-	rows []materializedViewSignedRow,
+	rows []materializedViewChangeRow,
 ) (string, error) {
 	values := make([]byte, 0, len(rows)*128)
 	for i, row := range rows {
@@ -966,7 +718,7 @@ func materializedViewDeltaSourceCTE(
 			if colIdx > 0 {
 				values = append(values, ',')
 			}
-			value, exists := row.values[strings.ToLower(column)]
+			value, exists := row.Values[strings.ToLower(column)]
 			if !exists {
 				return "", moerr.NewInternalErrorNoCtxf("incremental row is missing column %q", column)
 			}
@@ -984,18 +736,12 @@ func materializedViewDeltaSourceCTE(
 			values = append(values, materializedViewDeltaSQLType(sourceTypes[colIdx])...)
 			values = append(values, ')')
 		}
-		values = append(values, ',')
-		values = append(values, "CAST("...)
-		values = append(values, fmt.Sprint(row.sign)...)
-		values = append(values, " AS BIGINT)"...)
 		values = append(values, ')')
 	}
-	columns := make([]string, 0, len(desc.SourceColumns)+1)
+	columns := make([]string, 0, len(desc.SourceColumns))
 	for i, column := range desc.SourceColumns {
 		columns = append(columns, fmt.Sprintf("CAST(column_%d AS %s) AS %s", i, materializedViewDeltaSQLType(sourceTypes[i]), sqlquote.Ident(column)))
 	}
-	columns = append(columns, fmt.Sprintf("CAST(column_%d AS BIGINT) AS %s", len(desc.SourceColumns), materializedViewDeltaSignColumn(desc)))
-
 	cte := fmt.Sprintf("src AS (SELECT %s FROM (VALUES %s) AS __mo_mv_values)", strings.Join(columns, ","), string(values))
 	if len(cte) > materializedViewDeltaMaxSQL {
 		return "", errMaterializedViewDeltaSQLTooLarge
@@ -1017,66 +763,6 @@ func materializedViewDeltaGroupAlias(i int) string { return fmt.Sprintf("__mo_g_
 func materializedViewDeltaCountAlias(i int) string { return fmt.Sprintf("__mo_a_%d_count", i) }
 func materializedViewDeltaSumAlias(i int) string   { return fmt.Sprintf("__mo_a_%d_sum", i) }
 
-func materializedViewDeltaJoin(desc *incrementalDescription, targetAlias, deltaAlias string) string {
-	predicates := make([]string, len(desc.Groups))
-	for i, group := range desc.Groups {
-		target := targetAlias + "." + sqlquote.Ident(group.OutputColumn)
-		delta := deltaAlias + "." + materializedViewDeltaGroupAlias(i)
-		if group.NotNullable {
-			// Keep this as a plain equality so the optimizer can use a hash join.
-			// Null-safe equality is only required for nullable GROUP BY keys and
-			// can prevent the plain-equality hash-join optimization.
-			predicates[i] = target + " = " + delta
-		} else {
-			predicates[i] = target + " <=> " + delta
-		}
-	}
-	return strings.Join(predicates, " AND ")
-}
-
-func materializedViewDeltaUpdateSets(desc *incrementalDescription, targetAlias, deltaAlias string) []string {
-	sets := make([]string, 0, len(desc.Aggregates)*3+1)
-	for i, agg := range desc.Aggregates {
-		out := targetAlias + "." + sqlquote.Ident(agg.OutputColumn)
-		countDelta := deltaAlias + "." + materializedViewDeltaCountAlias(i)
-		sumDelta := deltaAlias + "." + materializedViewDeltaSumAlias(i)
-		switch agg.Kind {
-		case "count_star", "count_column":
-			sets = append(sets, fmt.Sprintf("%s = %s + %s", out, out, countDelta))
-		case "sum":
-			stateCount := targetAlias + "." + sqlquote.Ident(agg.StateCountColumn)
-			if agg.StateSumColumn == "" {
-				sets = append(sets,
-					fmt.Sprintf("%s = CASE WHEN %s + %s = 0 THEN NULL ELSE coalesce(%s,0) + coalesce(%s,0) END", out, stateCount, countDelta, out, sumDelta),
-					fmt.Sprintf("%s = %s + %s", stateCount, stateCount, countDelta))
-			} else {
-				stateSum := targetAlias + "." + sqlquote.Ident(agg.StateSumColumn)
-				sets = append(sets,
-					fmt.Sprintf("%s = CASE WHEN %s + %s = 0 THEN NULL ELSE coalesce(%s,0) + coalesce(%s,0) END", out, stateCount, countDelta, stateSum, sumDelta),
-					fmt.Sprintf("%s = coalesce(%s,0) + coalesce(%s,0)", stateSum, stateSum, sumDelta),
-					fmt.Sprintf("%s = %s + %s", stateCount, stateCount, countDelta))
-			}
-		case "avg":
-			stateSum := targetAlias + "." + sqlquote.Ident(agg.StateSumColumn)
-			stateCount := targetAlias + "." + sqlquote.Ident(agg.StateCountColumn)
-			sets = append(sets,
-				fmt.Sprintf("%s = CASE WHEN %s + %s = 0 THEN NULL ELSE (coalesce(%s,0) + coalesce(%s,0)) / (%s + %s) END", out, stateCount, countDelta, stateSum, sumDelta, stateCount, countDelta),
-				fmt.Sprintf("%s = coalesce(%s,0) + coalesce(%s,0)", stateSum, stateSum, sumDelta),
-				fmt.Sprintf("%s = %s + %s", stateCount, stateCount, countDelta))
-		case "min":
-			sets = append(sets, fmt.Sprintf("%s = CASE WHEN %s IS NULL THEN %s WHEN %s IS NULL THEN %s ELSE least(%s,%s) END",
-				out, out, sumDelta, sumDelta, out, out, sumDelta))
-		case "max":
-			sets = append(sets, fmt.Sprintf("%s = CASE WHEN %s IS NULL THEN %s WHEN %s IS NULL THEN %s ELSE greatest(%s,%s) END",
-				out, out, sumDelta, sumDelta, out, out, sumDelta))
-		case "count_distinct":
-		}
-	}
-	rowCount := targetAlias + "." + sqlquote.Ident(desc.RowCountColumn)
-	sets = append(sets, fmt.Sprintf("%s = %s + %s.__mo_row_delta", rowCount, rowCount, deltaAlias))
-	return sets
-}
-
 func materializedViewDeltaInsertProjection(desc *incrementalDescription, deltaAlias string) ([]string, []string) {
 	columns := make([]string, 0, len(desc.Groups)+len(desc.Aggregates)*3+1)
 	values := make([]string, 0, cap(columns))
@@ -1084,15 +770,13 @@ func materializedViewDeltaInsertProjection(desc *incrementalDescription, deltaAl
 		columns = append(columns, sqlquote.Ident(group.OutputColumn))
 		values = append(values, deltaAlias+"."+materializedViewDeltaGroupAlias(i))
 	}
-	if desc.GroupKeyColumn != "" {
-		groupArgs := make([]string, len(desc.Groups))
-		for i := range desc.Groups {
-			groupArgs[i] = deltaAlias + "." + materializedViewDeltaGroupAlias(i)
-		}
-		columns = append(columns, sqlquote.Ident(desc.GroupKeyColumn))
-		groupArgs = materializedViewGroupKeySQL(desc, groupArgs)
-		values = append(values, "serial_full("+strings.Join(groupArgs, ",")+")")
+	groupArgs := make([]string, len(desc.Groups))
+	for i := range desc.Groups {
+		groupArgs[i] = deltaAlias + "." + materializedViewDeltaGroupAlias(i)
 	}
+	columns = append(columns, sqlquote.Ident(desc.GroupKeyColumn))
+	groupArgs = materializedViewGroupKeySQL(desc, groupArgs)
+	values = append(values, "serial_full("+strings.Join(groupArgs, ",")+")")
 	for i, agg := range desc.Aggregates {
 		countDelta := deltaAlias + "." + materializedViewDeltaCountAlias(i)
 		sumDelta := deltaAlias + "." + materializedViewDeltaSumAlias(i)
@@ -1100,18 +784,13 @@ func materializedViewDeltaInsertProjection(desc *incrementalDescription, deltaAl
 		switch agg.Kind {
 		case "count_star", "count_column":
 			values = append(values, countDelta)
-		case "sum":
-			values = append(values, fmt.Sprintf("CASE WHEN %s = 0 THEN NULL ELSE %s END", countDelta, sumDelta))
-			if agg.StateSumColumn != "" {
-				columns = append(columns, sqlquote.Ident(agg.StateSumColumn))
-				values = append(values, sumDelta)
+		case "sum", "avg":
+			value := sumDelta
+			if agg.Kind == "avg" {
+				value = fmt.Sprintf("CASE WHEN %s = 0 THEN NULL ELSE %s / %s END", countDelta, sumDelta, countDelta)
 			}
-			columns = append(columns, sqlquote.Ident(agg.StateCountColumn))
-			values = append(values, countDelta)
-		case "avg":
-			values = append(values, fmt.Sprintf("CASE WHEN %s = 0 THEN NULL ELSE %s / %s END", countDelta, sumDelta, countDelta))
 			columns = append(columns, sqlquote.Ident(agg.StateSumColumn), sqlquote.Ident(agg.StateCountColumn))
-			values = append(values, sumDelta, countDelta)
+			values = append(values, value, sumDelta, countDelta)
 		case "min", "max":
 			values = append(values, sumDelta)
 		case "count_distinct":

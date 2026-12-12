@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 
@@ -107,99 +108,47 @@ func materializedViewTimezoneSensitiveFunction(name string) bool {
 	}
 }
 
-// validateMaterializedViewTimezoneColumns closes the gap where binding inserts
-// a TIMESTAMP conversion into an otherwise ordinary comparison. The persisted
-// MV definition does not carry the defining session timezone, so any reference
-// to a TIMESTAMP source column is unsafe for a background refresh.
-func validateMaterializedViewTimezoneColumns(ctx CompilerContext, stmt *tree.Select) error {
-	sources, ok := materializedViewDefinitionSources(stmt, ctx.DefaultDatabase())
-	if !ok {
-		return nil
-	}
-	timestampColumns := make(map[string]struct{})
-	for _, source := range sources {
-		dbName := string(source.SchemaName)
-		if dbName == "" {
-			dbName = ctx.DefaultDatabase()
-		}
-		_, def, err := ctx.Resolve(dbName, string(source.ObjectName), ctx.GetSnapshot(), nil)
-		if err != nil {
-			return err
-		}
-		if def == nil {
-			continue
-		}
-		for _, col := range def.Cols {
-			if col != nil && types.T(col.Typ.Id) == types.T_timestamp {
-				timestampColumns[strings.ToLower(col.Name)] = struct{}{}
-			}
-		}
-	}
-	var err error
-	if materializedViewHasTimezoneSensitiveJoin(stmt, timestampColumns) {
-		return moerr.NewNotSupported(ctx.GetContext(), "materialized view requires deterministic expressions without timezone-dependent TIMESTAMP conversions")
-	}
-	walkASTExpressions(stmt, func(expr tree.Expr) bool {
-		name, ok := expr.(*tree.UnresolvedName)
-		if ok && !name.Star {
-			if _, exists := timestampColumns[strings.ToLower(name.ColName())]; exists {
-				err = moerr.NewNotSupported(ctx.GetContext(), "materialized view requires deterministic expressions without timezone-dependent TIMESTAMP conversions")
-				return false
-			}
-		}
-		return true
-	})
-	return err
+// materializedViewExpressionRule checks executable expressions after binding.
+// This sees wildcard expansion and implicit join expressions. AST names alone
+// cannot distinguish same-named columns from different sources and cannot see
+// expressions synthesized by the binder.
+type materializedViewExpressionRule struct {
+	ctx        context.Context
+	fastReason string
 }
 
-// UsingJoinCond stores its identifiers outside tree.Expr, and NATURAL JOIN
-// stores no identifiers at all. The ordinary expression walker therefore
-// cannot see the comparison that binding synthesizes for either form. Reject
-// a USING comparison that names a TIMESTAMP column, and conservatively reject
-// NATURAL JOIN when one of the direct sources contains TIMESTAMP: the binder
-// chooses the common columns after this AST-level admission check.
-func materializedViewHasTimezoneSensitiveJoin(stmt *tree.Select, timestampColumns map[string]struct{}) bool {
-	if stmt == nil || len(timestampColumns) == 0 {
-		return false
+func (materializedViewExpressionRule) MatchNode(*Node) bool  { return false }
+func (materializedViewExpressionRule) IsApplyExpr() bool     { return true }
+func (materializedViewExpressionRule) ApplyNode(*Node) error { return nil }
+func (r *materializedViewExpressionRule) ApplyExpr(root *Expr) (*Expr, error) {
+	return root, visitExecutablePlanExprTree(root, func(expr *Expr) error {
+		// DISTINCT keys are serialized bytewise. A floating-point argument
+		// can have equal values with different bit patterns (e.g. signed zero).
+		if f := expr.GetF(); f != nil && uint64(f.Func.Obj)&function.Distinct != 0 &&
+			len(f.Args) == 1 && types.T(f.Args[0].Typ.Id).IsFloat() {
+			r.fastReason = "MV_FAST_UNSUPPORTED_FLOAT_DISTINCT_KEY"
+		}
+		if expr.GetCol() != nil && types.T(expr.Typ.Id) == types.T_timestamp {
+			return moerr.NewNotSupportedNoCtx("materialized view refresh requires a normalized DATETIME source column in place of TIMESTAMP")
+		}
+		return nil
+	})
+}
+
+func (r *materializedViewExpressionRule) validateQuery(q *Query) error {
+	rules := []VisitPlanRule{r}
+	p := &Plan{Plan: &plan.Plan_Query{Query: q}}
+	if err := NewVisitPlan(p, rules).Visit(r.ctx); err != nil {
+		return err
 	}
-	clauses, _ := materializedViewUnionAllClauses(stmt.Select)
-	var visit func(tree.TableExpr) bool
-	visit = func(expr tree.TableExpr) bool {
-		join, ok := expr.(*tree.JoinTableExpr)
-		if !ok {
-			return false
-		}
-		if strings.Contains(join.JoinType, "NATURAL") {
-			return true
-		}
-		switch cond := join.Cond.(type) {
-		case *tree.UsingJoinCond:
-			for _, col := range cond.Cols {
-				if _, ok := timestampColumns[strings.ToLower(string(col))]; ok {
-					return true
-				}
-			}
-		}
-		return visit(join.Left) || visit(join.Right)
-	}
-	for _, clause := range clauses {
-		if clause == nil || clause.From == nil {
-			continue
-		}
-		for _, expr := range clause.From.Tables {
-			if visit(expr) {
-				return true
-			}
-		}
-	}
-	return false
+	return visitMissingNodeExprs(q, q.Steps, rules)
 }
 
 func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView, createView *plan.CreateView) error {
 	if stmt.RefreshTiming == tree.MaterializedViewRefreshOnDemand && stmt.RefreshMethod != tree.MaterializedViewRefreshComplete {
 		return moerr.NewNotSupported(ctx.GetContext(), "materialized view ON DEMAND requires COMPLETE refresh")
 	}
-	sources, ok := materializedViewDefinitionSources(stmt.AsSource, ctx.DefaultDatabase())
+	sources, ok := bindMaterializedViewSources(stmt.AsSource, ctx.DefaultDatabase())
 	if !ok || len(sources) == 0 || len(sources) > mvdefinition.MaxSources {
 		return moerr.NewNotSupported(ctx.GetContext(), "materialized view requires 1 to 16 direct base sources or UNION ALL branches")
 	}
@@ -210,7 +159,6 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 	target := createView.TableDef
 	d := &mvdefinition.Definition{Format: mvdefinition.Format, AccountID: accountID,
 		Target: mvdefinition.Relation{Database: createView.Database, Name: target.Name}, Generation: 1,
-		CreateSQL: tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier()), RefreshSQL: materializedViewRefreshSQL(stmt.AsSource),
 		Method: materializedViewRefreshMethodName(stmt.RefreshMethod), Timing: materializedViewRefreshTimingName(stmt.RefreshTiming)}
 	for _, column := range target.Cols {
 		if !column.Hidden {
@@ -220,9 +168,6 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 	resolvedSources := make(map[string]*TableDef, len(sources))
 	for _, source := range sources {
 		database := string(source.SchemaName)
-		if database == "" {
-			database = ctx.DefaultDatabase()
-		}
 		name := string(source.ObjectName)
 		if err := validateMaterializedViewSourceTable(ctx, database, name); err != nil {
 			return err
@@ -235,17 +180,9 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 		version := def.Version
 		d.Sources = append(d.Sources, mvdefinition.Source{Relation: mvdefinition.Relation{Database: database, Name: name, DatabaseID: def.DbId, ID: def.TblId}, Version: &version})
 	}
-	// Source identities are deduplicated above, but every FROM/JOIN occurrence
-	// needs the database captured by CREATE, including aliases of the same table.
-	references, _ := materializedViewDefinitionSourceReferences(stmt.AsSource)
-	for _, source := range references {
-		if source.SchemaName == "" {
-			source.SchemaName = tree.Identifier(ctx.DefaultDatabase())
-		}
-		source.ExplicitSchema = true
-	}
-	// Re-render after source resolution so complete-refresh workers consume the
-	// same database binding accepted by CREATE, including cross-database joins.
+	// Capture public DDL and refresh SQL with the same source databases.
+	// SHOW CREATE must never expose the refresh-only state projections.
+	d.CreateSQL = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
 	d.RefreshSQL = materializedViewRefreshSQL(stmt.AsSource)
 	if resolveDivPrecisionIncrement(ctx) != function.DefaultDivPrecisionIncrement {
 		division := false
@@ -259,58 +196,44 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 			return moerr.NewNotSupported(ctx.GetContext(), "materialized view division requires the default div_precision_increment")
 		}
 	}
-	if _, err := BuildPlan(materializedViewRefreshCompilerContext{ctx}, DeepCopySelect(stmt.AsSource), false, nil); err != nil {
+	admission := materializedViewExpressionRule{ctx: ctx.GetContext()}
+	if _, err := bindAndOptimizeSelectQueryWithValidator(
+		plan.Query_SELECT, materializedViewRefreshCompilerContext{ctx}, DeepCopySelect(stmt.AsSource), false, true, admission.validateQuery,
+	); err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrInvalidInput) || moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
+			return err
+		}
 		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view background refresh query cannot bind: %v", err)
 	}
-	incrementalSpec := ""
-	unsupportedSourceReason := ""
 	if stmt.RefreshTiming == tree.MaterializedViewRefreshOnChange && stmt.RefreshMethod != tree.MaterializedViewRefreshComplete {
-		var stateCols []*ColDef
-		var refreshSQL string
-		incrementalSpec, stateCols, refreshSQL = buildMaterializedViewIncrementalPlanForDatabase(stmt.AsSource, target.Cols, ctx.DefaultDatabase(), materializedViewStateTableName(createView.Database, target.Name))
-		if incrementalSpec != "" {
-			desc, err := mvdefinition.DecodeIncremental(incrementalSpec)
+		desc, stateCols, refreshSQL := buildMaterializedViewIncrementalPlan(stmt.AsSource, target.Cols, materializedViewStateTableName(createView.Database, target.Name))
+		reason := admission.fastReason
+		if desc == nil {
+			reason = materializedViewIncrementalUnsupportedReason(stmt.AsSource)
+		} else if reason == "" {
+			reason = materializedViewIncrementalUnsupportedSourceReason(desc, resolvedSources)
+		}
+		if reason == "" {
+			data, err := json.Marshal(desc)
 			if err != nil {
 				return err
 			}
-			if reason := materializedViewIncrementalUnsupportedSourceReason(desc, resolvedSources); reason != "" {
-				incrementalSpec = ""
-				unsupportedSourceReason = reason
-			} else {
-				for _, col := range stateCols {
-					col.ColId = uint64(len(target.Cols))
-					target.Cols = append(target.Cols, col)
-				}
-				d.RefreshSQL = refreshSQL
-				d.Incremental = incrementalSpec
-				if desc.StateTable != "" {
-					d.State = &mvdefinition.Relation{Database: createView.Database, Name: desc.StateTable}
-				}
+			d.Incremental = base64.StdEncoding.EncodeToString(data)
+			d.RefreshSQL = refreshSQL
+			if desc.StateTable != "" {
+				d.State = &mvdefinition.Relation{Database: createView.Database, Name: desc.StateTable}
 			}
+			for _, col := range stateCols {
+				col.ColId = uint64(len(target.Cols))
+				col.Primary = col.Name == desc.GroupKeyColumn
+				target.Cols = append(target.Cols, col)
+			}
+			target.Pkey = &PrimaryKeyDef{Names: []string{desc.GroupKeyColumn}, PkeyColName: desc.GroupKeyColumn}
+		} else if stmt.RefreshMethod == tree.MaterializedViewRefreshFast {
+			return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view FAST refresh is not supported: %s", reason)
 		}
 	}
-	if stmt.RefreshMethod == tree.MaterializedViewRefreshFast && incrementalSpec == "" {
-		if unsupportedSourceReason != "" {
-			return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view FAST refresh is not supported: %s", unsupportedSourceReason)
-		}
-		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view FAST refresh is not supported: %s", materializedViewIncrementalUnsupportedReason(stmt.AsSource))
-	}
-	if primaryKeys := materializedViewIncrementalPrimaryKey(incrementalSpec); len(primaryKeys) > 0 {
-		for _, col := range target.Cols {
-			if strings.EqualFold(col.Name, primaryKeys[0]) {
-				col.Primary = true
-				col.NotNull = true
-				col.Typ.NotNullable = true
-				if col.Default != nil {
-					col.Default.NullAbility = false
-				}
-				break
-			}
-		}
-		target.Pkey = &PrimaryKeyDef{Names: primaryKeys, PkeyColName: primaryKeys[0]}
-	} else {
-		// Full-refresh-only and legacy incremental definitions retain the
-		// ordinary fake key used by existing materialized views.
+	if d.Incremental == "" {
 		fakePK := &ColDef{
 			ColId: uint64(len(target.Cols)), Name: catalog.FakePrimaryKeyColName, Hidden: true,
 			Typ: Type{Id: int32(types.T_uint64), AutoIncr: true}, Default: &plan.Default{NullAbility: false},
@@ -386,13 +309,6 @@ func materializedViewIncrementalUnsupportedSourceReason(
 	if def.Partition != nil || features.IsPartitioned(def.FeatureFlag) {
 		return "MV_FAST_UNSUPPORTED_PARTITION_SOURCE"
 	}
-	hasDistinct := false
-	for _, agg := range desc.Aggregates {
-		if agg.Kind == "count_distinct" || agg.Kind == "sum_distinct" || agg.Kind == "avg_distinct" {
-			hasDistinct = true
-			break
-		}
-	}
 	for _, name := range desc.SourceColumns {
 		found := false
 		for _, col := range def.Cols {
@@ -403,12 +319,7 @@ func materializedViewIncrementalUnsupportedSourceReason(
 				if types.T(col.Typ.Id) == types.T_enum {
 					return "MV_FAST_UNSUPPORTED_ENUM_SOURCE_TYPE"
 				}
-				isFloat := types.T(col.Typ.Id).IsFloat()
-				if hasDistinct && isFloat {
-					return "MV_FAST_UNSUPPORTED_FLOAT_DISTINCT_KEY"
-				}
-				if !materializedViewIncrementalGroupTypeSupported(col.Typ) &&
-					!isFloat {
+				if !materializedViewIncrementalGroupTypeSupported(col.Typ) && !types.T(col.Typ.Id).IsFloat() {
 					return "MV_FAST_UNSUPPORTED_SOURCE_COLLATION"
 				}
 				found = true
