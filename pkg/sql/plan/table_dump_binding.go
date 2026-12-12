@@ -98,7 +98,7 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 		case "timestampadd":
 			v.hasTimestampAdd = true
 		case "unix_timestamp":
-			v.hasUnixTimestamp = true
+			v.hasUnixTimestamp = v.hasUnixTimestamp || len(fn.Exprs) != 0
 		case "json_length", "json_set", "json_insert", "json_replace":
 			v.hasJSON = true
 		case "date_format", "datediff", "to_days", "to_seconds", "dayofweek", "week":
@@ -282,6 +282,7 @@ const (
 	tableDumpBindingPreTemporalNullability    tableDumpBindingMode = 1 << 7
 	tableDumpBindingPreUnixTimestampDatetime  tableDumpBindingMode = 1 << 8
 	tableDumpBindingPreUnixTimestampBounds    tableDumpBindingMode = 1 << 24
+	tableDumpBindingReleasedUnixTimestamp     tableDumpBindingMode = 1 << 25
 	tableDumpBindingPreJSON                   tableDumpBindingMode = 1 << 6
 	tableDumpBindingPreIncompleteTemporal     tableDumpBindingMode = 1 << 10
 	tableDumpBindingDDLColumnScope            tableDumpBindingMode = 1 << 9
@@ -552,7 +553,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -588,11 +589,13 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingPreTimeNullability != 0 {
 		bindCtx = function.WithLegacyTimeNullability(bindCtx)
 	}
-	if mode&tableDumpBindingPreUnixTimestampDatetime != 0 {
-		bindCtx = function.WithLegacyUnixTimestampDatetime(bindCtx)
-	}
-	if mode&tableDumpBindingPreUnixTimestampBounds != 0 {
-		bindCtx = function.WithLegacyUnixTimestampOverloads(bindCtx)
+	switch {
+	case mode&tableDumpBindingReleasedUnixTimestamp != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampV42)
+	case mode&tableDumpBindingPreUnixTimestampDatetime != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampBeforeDatetime)
+	case mode&tableDumpBindingPreUnixTimestampBounds != 0:
+		bindCtx = function.WithUnixTimestampBinding(bindCtx, function.UnixTimestampBeforeBounds)
 	}
 	if mode&tableDumpBindingPreIncompleteTemporal != 0 {
 		bindCtx = function.WithLegacyIncompleteTemporalStrings(bindCtx)
@@ -829,86 +832,32 @@ func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	return sameProjectedBoundExpression(a, b, boundExpressionNormalized)
 }
 
-// Version-one archives carry no bound-expression payload. For a literal well
-// inside the common UNIX_TIMESTAMP range, the old and new string overloads
-// have the same execution semantics even though their persisted IDs differ.
-// Normalize only those IDs, then compare the complete trees as usual.
-func sameTableDumpV1UnixTimestampBinding(a, b *planpb.Expr) bool {
-	if sameTableDumpBoundExpression(a, b) {
-		return true
-	}
+// SQL-only v1 archives can ignore a string overload change only when
+// every affected literal is stable, or when the complete saved target
+// already proves the released binding. Never project a supplied payload.
+func sameTableDumpV1UnixTimestampBinding(target, a, b *planpb.Expr) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	normalize := func(expr *planpb.Expr) *planpb.Expr {
-		copy := proto.Clone(expr).(*planpb.Expr)
-		if err := planpb.VisitExprTree(copy, func(node *planpb.Expr) error {
-			fn := node.GetF()
-			if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.ObjName, "unix_timestamp") || len(fn.Args) == 0 {
-				return nil
-			}
-			id, overload := function.DecodeOverloadID(fn.Func.Obj)
-			if id != int32(function.UNIX_TIMESTAMP) || (overload != 2 && overload != 3 && overload != 6 && overload != 7) {
-				return nil
-			}
-			literal := fn.Args[0].GetLit()
-			if literal == nil || !function.UnixTimestampLiteralStableAcrossTimeZones(literal.GetSval()) {
-				return nil
-			}
-			if overload == 6 || overload == 7 {
-				fn.Func.Obj = function.EncodeOverloadID(id, overload-4)
-			}
-			return nil
-		}); err != nil {
-			return nil
-		}
-		return copy
+	if sameProjectedBoundExpression(a, b, boundExpressionStableUnixTimestamp) {
+		return true
 	}
-	left, right := normalize(a), normalize(b)
-	return left != nil && right != nil && sameTableDumpBoundExpression(left, right)
-}
-
-// A v1 archive predating the new string overload can be restored into its
-// original table when the catalog still carries the released overload. The
-// target's complete persisted tree selects that generation; a newly bound
-// target cannot use this exception for a boundary-valued literal.
-func sameTableDumpV1SavedUnixTimestampBinding(target, a, b *planpb.Expr) bool {
-	if target == nil || a == nil || b == nil ||
-		!sameTableDumpBoundExpression(target, a) && !sameTableDumpBoundExpression(target, b) {
+	if target == nil || !sameTableDumpBoundExpression(target, a) && !sameTableDumpBoundExpression(target, b) {
 		return false
 	}
-	oldCount, eligible := 0, true
+	found, eligible := false, true
 	_ = planpb.VisitExprTree(target, func(node *planpb.Expr) error {
 		fn := node.GetF()
 		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
 			return nil
 		}
 		id, overload := function.DecodeOverloadID(fn.Func.Obj)
-		if id != int32(function.UNIX_TIMESTAMP) || (overload != 2 && overload != 3) || len(fn.Args) == 0 || fn.Args[0].GetLit() == nil {
-			eligible = false
-			return nil
-		}
-		oldCount++
+		found = true
+		eligible = eligible && id == function.UNIX_TIMESTAMP && (overload == 2 || overload == 3) &&
+			len(fn.Args) > 0 && fn.Args[0].GetLit() != nil
 		return nil
 	})
-	if !eligible || oldCount == 0 {
-		return false
-	}
-	normalize := func(expr *planpb.Expr) *planpb.Expr {
-		copy := proto.Clone(expr).(*planpb.Expr)
-		_ = planpb.VisitExprTree(copy, func(node *planpb.Expr) error {
-			fn := node.GetF()
-			if fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
-				id, overload := function.DecodeOverloadID(fn.Func.Obj)
-				if id == int32(function.UNIX_TIMESTAMP) && (overload == 6 || overload == 7) {
-					fn.Func.Obj = function.EncodeOverloadID(id, overload-4)
-				}
-			}
-			return nil
-		})
-		return copy
-	}
-	return sameTableDumpBoundExpression(normalize(a), normalize(b))
+	return found && eligible && sameProjectedBoundExpression(a, b, boundExpressionSavedUnixTimestamp)
 }
 
 func sameTableDumpBoundType(a, b planpb.Type) bool {
@@ -1785,6 +1734,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	budget := &tableDumpBindingBudget{}
 	timeZones := newTableDumpTimeZones(time.LoadLocation)
 	var sensitive bool
+	verifiedRelease := recovery != nil && recovery.verifiedRelease
 	var v1ReleaseScope *planpb.TableDef
 	for i, item := range items {
 		if err := ctx.GetContext().Err(); err != nil {
@@ -1797,11 +1747,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		if supplied != nil {
 			want = sourceItems[i].expr
 		}
-		previousRegistry, hasBoundLegacyClock := false, false
+		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
-			if fn := node.GetF(); !previousRegistry && fn != nil && fn.Func != nil && fn.RoutineCall == nil {
-				previousRegistry = currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+			if fn := node.GetF(); fn != nil && fn.Func != nil && fn.RoutineCall == nil {
+				previousRegistry = previousRegistry || currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+				// Only a saved whole-second call on a fractional input can
+				// distinguish the released TIMESTAMP overload from later ID 1.
+				if fn.Func.Obj == function.EncodeOverloadID(function.UNIX_TIMESTAMP, 1) && len(fn.Args) == 1 &&
+					fn.Args[0] != nil && fn.Args[0].Typ.Scale > 0 && node.Typ.Id == int32(types.T_int64) {
+					hasWholeSecondsUnix = true
+				}
 			}
 			return nil
 		})
@@ -1828,7 +1784,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		var matched bool
 		var parsed bool
 		recoverRelease := false
-		var verifiedBitCount, verifiedClock bool
+		var requireReleasedBinding bool
 		recoverPowerOwner := recovery != nil &&
 			(item.kind == "default" || (item.kind == "check" || item.kind == "generated") && tableDumpHasPower(item.expr, false))
 		// The released CREATE and ALTER paths could bind against declared
@@ -1862,7 +1818,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
 			proveReleasedPower := recoverPowerOwner && visit.hasPower
 			hasClockBinding := visit.hasNoArgClock && (item.kind == "default" || item.kind == "on_update")
-			proveReleasedClock := hasClockBinding && recovery != nil && recovery.verifiedRelease
+			proveReleasedClock := hasClockBinding && verifiedRelease
 			// The same no-argument clock SQL can bind at scale zero or six.
 			// A v1 fingerprint only records the SQL. New dumps must store
 			// the bound expression, and a v1 restore needs producer proof.
@@ -1871,9 +1827,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			var releasedModes tableDumpBindingMode
 			if proveReleasedClock {
-				verifiedClock = true
 				releasedModes |= tableDumpBindingLegacyClock
 			}
+			// A qualified v4.2 archive fixes the registry for the entire
+			// expression, including calls nested inside another default.
+			if verifiedRelease && visit.hasUnixTimestamp {
+				releasedModes |= tableDumpBindingReleasedUnixTimestamp
+			}
+			requireReleasedBinding = requireReleasedBinding || releasedModes != 0
 			if proveReleasedPower {
 				releasedModes |= tableDumpBindingPrePowerNullResults
 			}
@@ -1956,13 +1917,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					appendTimeEraCandidates()
 				}
 			}
-			if visit.hasUnixTimestamp {
-				// Rebind both released overload generations, including the
-				// pre-DATETIME implicit cast, under each applicable earlier era.
-				oldModes := append([]tableDumpBindingMode(nil), modes...)
-				for _, mode := range oldModes {
+			if visit.hasUnixTimestamp && !verifiedRelease {
+				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPreUnixTimestampBounds,
 						mode|tableDumpBindingPreUnixTimestampDatetime)
+					if hasWholeSecondsUnix {
+						modes = append(modes, mode|tableDumpBindingReleasedUnixTimestamp)
+					}
 				}
 			}
 			if visit.hasIncompleteTemporal {
@@ -1978,11 +1939,6 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			if hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesUnknown {
 				for _, mode := range slices.Clone(modes) {
 					modes = append(modes, mode|tableDumpBindingReleasedRandomBytes)
-				}
-			}
-			if proveReleasedRandomBytes {
-				for i := range modes {
-					modes[i] |= tableDumpBindingReleasedRandomBytes
 				}
 			}
 			if ddlScope != nil && visit.hasColumn {
@@ -2016,11 +1972,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 			}
 			primaryMode := tableDumpBindingCurrent | releasedModes
-			if proveReleasedClock {
-				for i := range modes {
-					modes[i] |= tableDumpBindingLegacyClock
-				}
-			} else if recovery == nil && hasBoundLegacyClock && visit.hasNoArgClock {
+			if recovery == nil && hasBoundLegacyClock && visit.hasNoArgClock {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingLegacyClock)
 				}
@@ -2029,12 +1981,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				// POW plans in SQL-only v1 manifests predate the NULL-producing
 				// overload. Verify or reconstruct the released binding.
 				primaryMode |= tableDumpBindingPrePowerNullResults
-				for i := range modes {
-					modes[i] |= tableDumpBindingPrePowerNullResults
-				}
 			} else if visit.hasPower {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
+				}
+			}
+			if primaryMode != tableDumpBindingCurrent {
+				for i := range modes {
+					modes[i] |= primaryMode
 				}
 			}
 			// All session witnesses share the ordinary cancellation and total
@@ -2084,7 +2038,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// only a mode-independent floating binding. Integer bindings must
 			// still round-trip through an ordinary v1 dump.
 			bitCountProof := releasedBitCountProof{table: target}
-			proveBitCount := recovery != nil && recovery.verifiedRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
+			proveBitCount := verifiedRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
 				bitCountProof.matches(ctx.GetContext(), item, ast, item.expr)
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
@@ -2095,8 +2049,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 				proveBitCount = dependency.floatBitCount
 			}
-			verifiedBitCount = verifiedBitCount || proveBitCount
 			if proveBitCount {
+				requireReleasedBinding = true
 				releasedModes |= tableDumpBindingReleasedBitCount
 				recoverRelease = true
 				if v1ReleaseScope == nil {
@@ -2341,8 +2295,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							// A SQL-only v1 archive may reproduce a released UNIX_TIMESTAMP
 							// binding or differ only in declaration/catalog annotations.
 							unixV1 := supplied == nil && visit.hasUnixTimestamp &&
-								(sameTableDumpV1UnixTimestampBinding(first, candidate) ||
-									sameTableDumpV1SavedUnixTimestampBinding(want, first, candidate))
+								sameTableDumpV1UnixTimestampBinding(want, first, candidate)
 							sameDDLScope := recovery != nil && mode&tableDumpBindingDDLColumnScope != 0 &&
 								sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope)
 							if !unixV1 && !sameDDLScope {
@@ -2515,17 +2468,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				!sameProjectedBoundExpression(releasedDeclaration.expr, releasedCatalog.expr, boundExpressionCatalogColumnScope) {
 				sensitive = true
 			}
-			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes || verifiedBitCount || verifiedClock) {
+			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes || requireReleasedBinding) {
 				recovery.expressions[i] = releasedDeclaration.expr
 				recovery.releasedPower = recovery.releasedPower || releasedDeclaration.releasedPower
 			}
-			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes || verifiedBitCount || verifiedClock) &&
+			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes || requireReleasedBinding) &&
 				(recovery.expressions[i] == nil || proto.Equal(item.expr, releasedCatalog.expr)) {
 				recovery.expressions[i] = releasedCatalog.expr
 				recovery.releasedPower = recovery.releasedPower || releasedCatalog.releasedPower
 			}
 		}
-		if (verifiedBitCount || verifiedClock) && recovery.expressions[i] == nil {
+		if requireReleasedBinding && recovery.expressions[i] == nil {
 			matched = false
 		}
 		if !parsed || !matched {

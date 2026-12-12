@@ -29,6 +29,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func requireUnixTimestampOverload(t *testing.T, expr *planpb.Expr, overload int32) {
+	t.Helper()
+	var calls []int64
+	require.NoError(t, planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+		if fn := node.GetF(); fn != nil && fn.GetFunc().GetObjName() == "unix_timestamp" {
+			calls = append(calls, fn.Func.Obj)
+		}
+		return nil
+	}))
+	require.Equal(t, []int64{function.EncodeOverloadID(function.UNIX_TIMESTAMP, overload)}, calls)
+}
+
 // The fixture was marshaled from TableDef produced by v4.2.9 BuildPlan for:
 // CREATE TABLE released_default (
 //
@@ -63,17 +75,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 		for _, col := range node.RowsetData.Cols {
 			for _, row := range col.Data {
 				insertDefaults = append(insertDefaults, row.Expr)
-				found := false
-				require.NoError(t, planpb.VisitExprTree(row.Expr, func(expr *planpb.Expr) error {
-					if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
-						id, overload := function.DecodeOverloadID(fn.Func.Obj)
-						require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
-						require.Equal(t, int32(2), overload)
-						found = true
-					}
-					return nil
-				}))
-				require.True(t, found, "omitted column must use the saved overload")
+				requireUnixTimestampOverload(t, row.Expr, 2)
 			}
 		}
 	}
@@ -90,17 +92,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			col := table.Cols[i]
 			require.Equal(t, tc.name, col.Name)
-			found := false
-			require.NoError(t, planpb.VisitExprTree(col.Default.Expr, func(expr *planpb.Expr) error {
-				if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
-					id, overload := function.DecodeOverloadID(fn.Func.Obj)
-					require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
-					require.Equal(t, int32(2), overload)
-					found = true
-				}
-				return nil
-			}))
-			require.True(t, found)
+			requireUnixTimestampOverload(t, col.Default.Expr, 2)
 			executor, err := colexec.NewExpressionExecutor(proc, insertDefaults[i])
 			require.NoError(t, err)
 			defer executor.Free()
@@ -126,20 +118,15 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	built, err := BuildPlan(compiler, stmt, false, nil)
 	require.NoError(t, err)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
-	legacy := proto.Clone(current).(*planpb.TableDef)
-	for _, col := range legacy.Cols[:2] {
-		found := false
-		require.NoError(t, planpb.VisitExprTree(col.Default.Expr, func(expr *planpb.Expr) error {
-			if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
-				fid, overload := function.DecodeOverloadID(fn.Func.Obj)
-				require.Equal(t, int32(function.UNIX_TIMESTAMP), fid)
-				require.Equal(t, int32(6), overload)
-				fn.Func.Obj = function.EncodeOverloadID(fid, 2)
-				found = true
-			}
-			return nil
-		}))
-		require.True(t, found)
+	_, _, err = RecoverTableDumpV1Bindings(compiler, current)
+	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+
+	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	for i := range 2 {
+		requireUnixTimestampOverload(t, current.Cols[i].Default.Expr, 6)
+		requireUnixTimestampOverload(t, legacy.Cols[i].Default.Expr, 2)
 	}
 	encoded, err := proto.Marshal(legacy)
 	require.NoError(t, err)
@@ -149,6 +136,20 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	require.NoError(t, err)
 	_, err = AnalyzeTableDumpBindings(compiler, current, &restored)
 	require.NoError(t, err)
+
+	// A later v1 load into the same catalog can use its saved binding.
+	before := proto.Clone(&restored)
+	replacement, _, err := RecoverTableDumpV1Bindings(compiler, &restored)
+	require.NoError(t, err)
+	require.Nil(t, replacement)
+	require.True(t, proto.Equal(before, &restored))
+	forged := proto.Clone(&restored).(*planpb.TableDef)
+	forged.Cols[0].Default.Expr.Typ.Scale++
+	_, _, err = RecoverTableDumpV1Bindings(compiler, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression")
+	_, _, err = RecoverTableDumpV1BindingsForVerifiedRelease(compiler, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression")
+
 	evaluate := func(col *planpb.ColDef) int64 {
 		t.Helper()
 		expr, err := getDefaultExprForAssignment(t.Context(), col, "", proc, false)
@@ -177,19 +178,10 @@ func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
 	built, err := BuildPlan(compiler, stmt, false, nil)
 	require.NoError(t, err)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
-	legacy := proto.Clone(current).(*planpb.TableDef)
-	changed := false
-	require.NoError(t, planpb.VisitExprTree(legacy.Cols[0].Default.Expr, func(expr *planpb.Expr) error {
-		if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
-			id, overload := function.DecodeOverloadID(fn.Func.Obj)
-			require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
-			require.Equal(t, int32(6), overload)
-			fn.Func.Obj = function.EncodeOverloadID(id, 2)
-			changed = true
-		}
-		return nil
-	}))
-	require.True(t, changed)
+	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	requireUnixTimestampOverload(t, legacy.Cols[0].Default.Expr, 2)
 
 	for _, tc := range []struct {
 		name string
@@ -225,48 +217,6 @@ func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 			require.True(t, sensitive, "v1 has no payload to distinguish the changed range semantics")
 		})
 	}
-}
-
-func TestTableDumpV1UnixTimestampBoundaryRestoresSavedLegacyBinding(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	proc.GetSessionInfo().TimeZone = time.UTC
-	compiler := NewMockCompilerContext(false, proc)
-	stmt, err := mysql.ParseOne(t.Context(),
-		"create table t(a bigint default (unix_timestamp('3001-01-20 00:00:00')))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
-	current := built.GetDdl().GetCreateTable().GetTableDef()
-	legacy := proto.Clone(current).(*planpb.TableDef)
-	changed := false
-	require.NoError(t, planpb.VisitExprTree(legacy.Cols[0].Default.Expr, func(expr *planpb.Expr) error {
-		if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
-			id, overload := function.DecodeOverloadID(fn.Func.Obj)
-			require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
-			require.Equal(t, int32(6), overload)
-			fn.Func.Obj = function.EncodeOverloadID(id, 2)
-			changed = true
-		}
-		return nil
-	}))
-	require.True(t, changed)
-	encoded, err := proto.Marshal(legacy)
-	require.NoError(t, err)
-	var persisted planpb.TableDef
-	require.NoError(t, proto.Unmarshal(encoded, &persisted))
-	before := proto.Clone(&persisted)
-	restored, changed, err := RecoverTableDumpV1Bindings(compiler, &persisted)
-	require.NoError(t, err)
-	require.False(t, changed)
-	require.Nil(t, restored)
-	require.True(t, proto.Equal(before, &persisted))
-	forged := proto.Clone(&persisted).(*planpb.TableDef)
-	forged.Cols[0].Default.Expr.Typ.Scale++
-	_, _, err = RecoverTableDumpV1Bindings(compiler, forged)
-	require.ErrorContains(t, err, "cannot verify bound default expression")
-	_, _, err = RecoverTableDumpV1Bindings(compiler, current)
-	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 }
 
 func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
@@ -333,7 +283,7 @@ func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
 				var ctx CompilerContext = compiler
 				if legacy {
 					ctx = tableDumpBindContext{CompilerContext: compiler,
-						ctx: function.WithLegacyUnixTimestampDatetime(compiler.GetContext())}
+						ctx: function.WithUnixTimestampBinding(compiler.GetContext(), function.UnixTimestampBeforeDatetime)}
 				}
 				built, buildErr := BuildPlan(ctx, stmt, false, nil)
 				require.NoError(t, buildErr)

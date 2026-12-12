@@ -771,7 +771,6 @@ func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
 
 func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 	proc := newPlanTestProcess(t)
-	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 5*3600+30*60)
 	proc.GetSessionInfo().LCTimeNames = "en_US"
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
@@ -785,30 +784,51 @@ func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 		}
 		return "", nil
 	}
-	columns := make([]string, 8)
-	for i := range columns {
-		columns[i] = fmt.Sprintf("c%d varchar(200) default (concat("+
-			"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
-			"date_format(from_unixtime(1709251200),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i)
-	}
-	stmt, err := mysql.ParseOne(t.Context(), "create table t("+strings.Join(columns, ",")+")", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
-	def := built.GetDdl().GetCreateTable().GetTableDef()
-	require.GreaterOrEqual(t, len(def.Cols), len(columns))
-	for _, col := range def.Cols[:len(columns)] {
-		require.Equal(t, "0:Mar 2024-03-01 05:30:00", col.Default.Expr.GetLit().GetSval())
-	}
-	proc.GetSessionInfo().TimeZone = time.UTC
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	// Reuse the creation session across both repeated and distinct
+	// expressions. Even a column with a shared witness needs a full match.
+	for _, tc := range []struct {
+		name        string
+		count, step int
+	}{
+		{"repeated", 8, 0},
+		{"distinct", 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 5*3600+30*60)
+			columns := make([]string, tc.count)
+			for i := range columns {
+				columns[i] = fmt.Sprintf("c%d varchar(200) default (concat("+
+					"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
+					"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, 1709251200+i*tc.step*3600)
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "create table t("+strings.Join(columns, ",")+")", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(compiler, stmt, false, nil)
+			require.NoError(t, err)
+			def := built.GetDdl().GetCreateTable().GetTableDef()
+			for i := range columns {
+				want := fmt.Sprintf("0:Mar 2024-03-01 %02d:30:00", 5+i*tc.step)
+				require.Equal(t, want, def.Cols[i].Default.Expr.GetLit().GetSval())
+			}
 
-	forged := proto.Clone(def).(*planpb.TableDef)
-	forged.Cols[len(columns)-1].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: "forged"}
-	_, err = AnalyzeTableDumpBindings(compiler, def, forged)
-	require.Error(t, err)
+			// Keep the same bounded search for genuine and tampered payloads.
+			// The historical Japanese case exercises the full rejection budget.
+			const visitLimit = 100_000
+			before := proto.Clone(def)
+			proc.GetSessionInfo().TimeZone = time.UTC
+			for _, supplied := range []*planpb.TableDef{nil, def} {
+				capture, err := analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, supplied, visitLimit)
+				require.NoError(t, err)
+				require.True(t, capture)
+			}
+			forged := proto.Clone(def).(*planpb.TableDef)
+			forged.Cols[tc.count-1].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: "0:Mar 2024-03-01 25:30:00"}
+			_, err = analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, forged, visitLimit)
+			require.ErrorContains(t, err, "expression binding exceeds limit")
+			require.True(t, proto.Equal(before, def))
+		})
+	}
 }
 
 func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
@@ -862,56 +882,6 @@ func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
 	require.True(t, proto.Equal(before, &persisted))
 	require.Same(t, time.UTC, proc.GetSessionInfo().TimeZone)
 	require.Equal(t, "en_US", proc.GetSessionInfo().LCTimeNames)
-}
-
-func TestTableDumpSharedTimezoneWitnessAcrossDistinctDefaults(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 5*3600+30*60)
-	proc.GetSessionInfo().LCTimeNames = "en_US"
-	compiler := NewMockCompilerContext(false, proc)
-	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
-		switch name {
-		case "lc_time_names":
-			return "en_US", nil
-		case "div_precision_increment":
-			return int64(0), nil
-		case "explicit_defaults_for_timestamp":
-			return true, nil
-		}
-		return "", nil
-	}
-	columns := make([]string, 3)
-	for i, unixTime := range []int{1709251200, 1709254800, 1709258400} {
-		columns[i] = fmt.Sprintf("c%d varchar(200) default (concat("+
-			"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
-			"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, unixTime)
-	}
-	stmt, err := mysql.ParseOne(t.Context(), "create table t("+strings.Join(columns, ",")+")", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
-	def := built.GetDdl().GetCreateTable().GetTableDef()
-	for i, want := range []string{
-		"0:Mar 2024-03-01 05:30:00",
-		"0:Mar 2024-03-01 06:30:00",
-		"0:Mar 2024-03-01 07:30:00",
-	} {
-		require.Equal(t, want, def.Cols[i].Default.Expr.GetLit().GetSval())
-	}
-	before := proto.Clone(def)
-	proc.GetSessionInfo().TimeZone = time.UTC
-	for _, supplied := range []*planpb.TableDef{nil, def} {
-		capture, err := AnalyzeTableDumpBindings(compiler, def, supplied)
-		require.NoError(t, err)
-		require.True(t, capture)
-	}
-	require.True(t, proto.Equal(before, def))
-
-	forged := proto.Clone(def).(*planpb.TableDef)
-	forged.Cols[len(columns)-1].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: "forged"}
-	_, err = AnalyzeTableDumpBindings(compiler, def, forged)
-	require.Error(t, err)
 }
 
 func TestTableDumpCurrentMonthAbbrevNamedZoneRules(t *testing.T) {
