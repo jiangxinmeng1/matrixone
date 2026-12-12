@@ -3162,30 +3162,35 @@ func TestMaterializedViewIncrementalPlannerHelpers(t *testing.T) {
 func TestMaterializedViewRefreshCanWriteHiddenState(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	ctx := &mock.ctxt
-	ctx.SetContext(context.Background())
-	def := &TableDef{
-		Name: "mv_state", DbName: "tpch", TblId: 100, DbId: 1, TableType: "m",
-		Createsql: "create materialized view mv_state as select service, count(*) from nation group by service",
-		Cols: []*ColDef{
-			{Name: "service", Typ: Type{Id: int32(types.T_varchar)}},
-			{Name: "__mv_state", Hidden: true, Typ: Type{Id: int32(types.T_int64)}},
-			{Name: catalog.FakePrimaryKeyColName, Hidden: true, Primary: true, Typ: Type{Id: int32(types.T_uint64), AutoIncr: true}},
-			{Name: catalog.Row_ID, Hidden: true, Typ: Type{Id: int32(types.T_Rowid)}},
-		},
-		Pkey: &PrimaryKeyDef{Names: []string{catalog.FakePrimaryKeyColName}, PkeyColName: catalog.FakePrimaryKeyColName},
+	def, d := testMaterializedViewTable(t, "mv_state")
+	def.Cols = []*ColDef{
+		{Name: "service", Typ: Type{Id: int32(types.T_varchar)}},
+		{Name: "__mo_mv_row_count", Hidden: true, Typ: Type{Id: int32(types.T_int64)}},
+		{Name: "__mo_mv_group_key", Hidden: true, Primary: true, Typ: Type{Id: int32(types.T_int64)}},
+		{Name: catalog.Row_ID, Hidden: true, Typ: Type{Id: int32(types.T_Rowid)}},
 	}
+	def.Pkey = &PrimaryKeyDef{Names: []string{"__mo_mv_group_key"}, PkeyColName: "__mo_mv_group_key"}
 	ctx.tables[def.Name] = def
 	ctx.objects[def.Name] = &ObjectRef{SchemaName: "tpch", ObjName: def.Name}
 
-	fixture, d := testMaterializedViewTable(t, "mv_state")
-	def.Props = fixture.Props
-	ctx.SetContext(mvdefinition.WithAuthority(defines.AttachAccountId(context.Background(), 0), d))
-	_, err := runOneStmt(mock, t, "insert into mv_state (service, __mv_state, __mo_fake_pk_col) select 'api', 1, 1")
+	const delta = "insert into mv_state (service, __mo_mv_row_count, __mo_mv_group_key) values ('api', -1, 1) " +
+		"on duplicate key update __mo_mv_row_count = __mo_mv_row_count + values(__mo_mv_row_count)"
+	account := defines.AttachAccountId(t.Context(), 0)
+	ctx.SetContext(account)
+	_, err := runOneStmt(mock, t, delta)
+	require.Error(t, err)
+
+	ctx.SetContext(mvdefinition.WithAuthority(account, d))
+	_, err = runOneStmt(mock, t, "insert into mv_state (service, __mo_mv_row_count, __mo_mv_group_key) select 'api', 1, 1")
 	require.NoError(t, err)
-	_, err = runOneStmt(mock, t, "update mv_state set __mv_state = __mv_state + 1 where service = 'api'")
+	_, err = runOneStmt(mock, t, "update mv_state set __mo_mv_row_count = __mo_mv_row_count + 1 where service = 'api'")
 	require.NoError(t, err)
-	_, err = runOneStmt(mock, t, "insert into mv_state (service, __mv_state, __mo_fake_pk_col) values (null, 2, 1) on duplicate key update __mv_state = values(__mv_state)")
+	p, err := runOneStmt(mock, t, delta)
 	require.NoError(t, err)
+	dedup := odkuDedupCtx(t, p)
+	require.Equal(t, []int32{1}, dedup.UpdateColIdxList)
+	require.Equal(t, dedup.UpdateColIdxList, dedup.UpdateCheckColIdxList,
+		"a hidden-only delta must participate in the no-op check")
 }
 
 func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {

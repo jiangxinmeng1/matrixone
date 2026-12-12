@@ -3369,10 +3369,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectTag := selectNode.BindingTags[0]
 	scanTag := builder.genNewBindTag()
-	updateExprs := make(map[string]*plan.Expr)
-	// Keep the executable assignment stream separate from updateExprs. SQL
-	// assignments are ordered and a target may occur more than once; the map is
-	// only the final per-column summary used by index planning and update checks.
+	// Keep validated targets separate from the ordered assignment stream.
+	// A target can be assigned repeatedly and still needs just one comparison.
+	explicitCols := make(map[string]struct{}, len(astUpdateExprs))
 	updateColIdxList := make([]int32, 0, len(astUpdateExprs))
 	updateColExprList := make([]*plan.Expr, 0, len(astUpdateExprs))
 	possiblyChangedCols := make(map[string]struct{})
@@ -3380,7 +3379,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// Once any assignment to a primary key is not proven immutable, a later
 	// direct literal/marker assignment cannot make the ordered stream safe again.
 	unprovenPrimaryKeyCols := make(map[string]struct{})
-	autoUpdateCols := make(map[string]bool)
+	autoUpdateCols := make(map[string]struct{})
 
 	if len(astUpdateExprs) == 0 {
 		if builder.isInsertIgnore {
@@ -3483,6 +3482,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				continue
 			}
 
+			explicitCols[colDef.Name] = struct{}{}
 			isPrimaryKey := slices.Contains(tableDef.Pkey.Names, colDef.Name)
 			// Use the bound row owner, before assignment casts obscure the column.
 			// Unlike VALUES(pk), an existing-row identity is safe for every arbiter.
@@ -3501,7 +3501,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				isOnDupColumn(updateExpr, selectTag, incomingColPos) {
 				// Elide execution, but retain explicit assignment ownership so an
 				// ON UPDATE expression cannot replace this unchanged primary key.
-				updateExprs[colDef.Name] = updateExpr
 				if _, unproven := unprovenPrimaryKeyCols[colDef.Name]; !unproven {
 					immutablePrimaryKeyCols[colDef.Name] = struct{}{}
 				}
@@ -3543,7 +3542,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					unprovenPrimaryKeyCols[colDef.Name] = struct{}{}
 				}
 			}
-			updateExprs[colDef.Name] = updateExpr
 			updateColIdxList = append(updateColIdxList, colIdx)
 			updateColExprList = append(updateColExprList, updateExpr)
 		}
@@ -3551,16 +3549,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 	if onDupAction == plan.Node_UPDATE {
 		for _, col := range tableDef.Cols {
-			if col.OnUpdate != nil && col.OnUpdate.Expr != nil && updateExprs[col.Name] == nil {
+			if _, explicit := explicitCols[col.Name]; !explicit && col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 				newDefExpr, err := builder.bindUpdateAutomaticValue(col, builder.isInsertIgnore)
 				if err != nil {
 					return 0, err
 				}
 
-				updateExprs[col.Name] = newDefExpr
 				updateColIdxList = append(updateColIdxList, tableDef.Name2ColIndex[col.Name])
 				updateColExprList = append(updateColExprList, newDefExpr)
-				autoUpdateCols[col.Name] = true
+				autoUpdateCols[col.Name] = struct{}{}
 			}
 		}
 
@@ -3572,18 +3569,17 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				return 0, err
 			}
 			updateColExprList[i] = updateExpr
-			updateExprs[tableDef.Cols[updateColIdxList[i]].Name] = updateExpr
 		}
 
-		// Keep the dependency set separate from updateExprs: updateExprs is the
-		// final per-column summary and receives every generated expression below,
-		// while possiblyChangedCols describes which keys may need maintenance.
-		seedCols := make(map[string]struct{}, len(updateExprs))
-		for colName := range updateExprs {
-			if _, immutable := immutablePrimaryKeyCols[colName]; immutable {
-				continue
+		// Index and constraint maintenance includes implicit writes too.
+		seedCols := make(map[string]struct{}, len(explicitCols)+len(autoUpdateCols))
+		for name := range explicitCols {
+			if _, immutable := immutablePrimaryKeyCols[name]; !immutable {
+				seedCols[name] = struct{}{}
 			}
-			seedCols[colName] = struct{}{}
+		}
+		for name := range autoUpdateCols {
+			seedCols[name] = struct{}{}
 		}
 		possiblyChangedCols, err = collectGeneratedColumnDependents(
 			builder.GetContext(), tableDef, seedCols,
@@ -3614,7 +3610,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				return 0, err
 			}
 			replaceColRefTag(genExpr, 0, scanTag)
-			updateExprs[col.Name] = genExpr
 			updateColIdxList = append(updateColIdxList, int32(i))
 			updateColExprList = append(updateColExprList, genExpr)
 		}
@@ -4292,19 +4287,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					oldColList[i].ColPos = int32(i)
 				}
 
-				noopSkipSeeds := make(map[string]struct{}, len(autoUpdateCols))
-				for name := range autoUpdateCols {
-					noopSkipSeeds[name] = struct{}{}
-				}
 				noopSkipCols, err := collectGeneratedColumnDependents(
-					builder.GetContext(), tableDef, noopSkipSeeds,
+					builder.GetContext(), tableDef, autoUpdateCols,
 				)
 				if err != nil {
 					return 0, err
 				}
-				updateCheckColIdxList := make([]int32, 0, len(updateExprs))
+				updateCheckColIdxList := make([]int32, 0, len(explicitCols))
 				for i, col := range tableDef.Cols {
-					if col.Name == catalog.Row_ID || col.Hidden {
+					if col.Name == catalog.Row_ID {
 						continue
 					}
 					if _, skipped := noopSkipCols[col.Name]; skipped {
@@ -4313,7 +4304,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					if _, immutable := immutablePrimaryKeyCols[col.Name]; immutable {
 						continue
 					}
-					if _, written := updateExprs[col.Name]; written {
+					// Explicit targets have already passed write validation. A refresh
+					// can change only a hidden accumulator. Visibility matters solely
+					// for generated columns added by the planner.
+					_, explicit := explicitCols[col.Name]
+					if explicit || (col.GeneratedCol != nil && !col.Hidden) {
 						updateCheckColIdxList = append(updateCheckColIdxList, int32(i))
 					}
 				}
